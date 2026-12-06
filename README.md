@@ -180,11 +180,36 @@ Testele Node folosesc mock CyberMP; nu s-a executat într-un CyberMP real.
 - https://docs.cyber.mp/guides/resources/adding-resource-files/
 - https://docs.cyber.mp/guides/resources/exports/
 
-RED4ext este proiectul Octavian Dima / contributors. Licența upstream este inclusă ca referință. Implementare independentă, neafiliată cu RED4ext sau CyberMP.
+RED4ext este proiectul Octavian Dima / contributors. Notița MIT a codului adaptat din RED4ext este păstrată în `docs/UPSTREAM-RED4ext-LICENSE.txt` și în capul bundle-urilor. Port neoficial, neafiliat cu RED4ext sau CyberMP.
 
 ## Licență
 
-Copyright (c) 2026 Ombra Studios. Toate drepturile rezervate. Codul este public doar pentru vizualizare: folosirea,
-rularea, copierea, modificarea sau distribuirea lui cer acordul scris al Ombra Studios. Termenii compleți sunt în
-[LICENSE](LICENSE). Părțile derivate din RED4ext / RED4ext.SDK rămân sub licența MIT
-([docs/UPSTREAM-RED4ext-LICENSE.txt](docs/UPSTREAM-RED4ext-LICENSE.txt)).
+RED4ext-MP este dezvoltat și întreținut de **Ombra-Net** (Ombra Studios) pentru comunitatea CyberMP și este publicat sub
+**Ombra-Net Community License 1.0** ([LICENSE](LICENSE)). Pe scurt (textul în engleză din LICENSE este cel valabil):
+
+- **Ai voie**, gratuit, să descarci RED4ext-MP din sursa oficială Ombra-Net, să-l folosești și să-l modifici pentru
+  proiectele tale CyberMP necomerciale, inclusiv pe serverele tale necomerciale. Echipa ta (membri, staff, voluntari) și
+  furnizorul de hosting pot avea copii private pentru același proiect.
+- **Jucătorii** primesc automat fișierele client când intră pe server; le pot folosi doar ca să joace pe acel server.
+- **Ai voie** să publici gratuit pluginurile tale care folosesc API-ul RED4ext-MP, fără să incluzi RED4ext-MP în ele, cu
+  mențiunea că necesită RED4ext-MP din sursa oficială. Pot conține copii ale `sdk/red4ext-mp.d.ts`, cod adaptat din
+  `examples/` și codul inserat de `tools/cpp2js` în modulele generate din surse pe care ai dreptul să le folosești.
+- **Ai voie** să arăți și să citezi fragmente scurte în tutoriale, videoclipuri, articole și discuții, cu sursa
+  „RED4ext-MP by Ombra-Net”.
+- **Nu ai voie** fără acordul scris al Ombra-Net: să redistribui RED4ext-MP (copii, oglinzi, arhive, modpack-uri, patch-uri
+  care recreează o versiune modificată, fork-uri publicate ca versiune separată), să-l folosești comercial (inclusiv
+  servere sau pluginuri cu VIP, abonamente, donații, iteme plătite sau muncă plătită), să-l folosești în afara CyberMP,
+  să-l vinzi, închiriezi sau sublicențiezi, să ștergi notițele de licență ori să prezinți o versiune modificată ca
+  oficială.
+- **Fork-urile pe GitHub**: condițiile GitHub permit oricui să vadă repozitoriul și să-i facă fork pe GitHub; orice altă
+  folosire a unui fork este permisă doar pentru a pregăti contribuții către sursa oficială.
+- **Ajută la dezvoltare**: raportează bug-uri și propune fixuri, vezi [CONTRIBUTING.md](CONTRIBUTING.md). Ombra-Net
+  menționează contribuțiile folosite în notele de versiune.
+- Păstrează fișierul LICENSE cu copiile sursei și notița de licență din capul bundle-urilor. Proiectele cu descriere
+  publică menționează „Uses RED4ext-MP by Ombra-Net”, cu link către sursa oficială.
+
+Sursa oficială: <https://github.com/Ombra-Studios/RED4ext-MP-cpp2js>. Cererile de permisiune (folosire comercială,
+folosire în afara CyberMP, redistribuire) se trimit printr-un issue acolo; o permisiune e valabilă doar dacă e dată în
+scris din contul GitHub Ombra-Studios. Materialul original din RED4ext / RED4ext.SDK rămâne disponibil de la autorii
+lui sub licența MIT ([docs/UPSTREAM-RED4ext-LICENSE.txt](docs/UPSTREAM-RED4ext-LICENSE.txt)); portul Ombra-Net, în
+ansamblu, este sub licența de mai sus.

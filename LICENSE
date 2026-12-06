@@ -1,53 +1,247 @@
-RED4ext-MP Proprietary License
+Ombra-Net Community License
+Version 1.0
 
-Copyright (c) 2026 Ombra Studios. All rights reserved.
+Copyright (c) 2026 Ombra-Net (Ombra Studios). All rights reserved, except as
+granted below.
 
-1. Ownership. The software in this repository, including its source code,
-   documentation, tests, tools and generated files (the "Software"), is owned
-   by Ombra Studios, except for the third-party portions listed in section 6.
+RED4ext-MP is developed and maintained by Ombra-Net for the CyberMP community.
+This license lets CyberMP developers download, use and modify RED4ext-MP for
+their own non-commercial CyberMP projects, and invites them to help develop it
+by reporting bugs and proposing fixes. Ombra-Net remains the only publisher of
+RED4ext-MP.
 
-2. No license by publication. The Software is published for viewing only.
-   Making the repository public does not grant any license, express or
-   implied, other than the limited rights in section 3.
+1. Definitions
 
-3. Permitted use. You may view the Software on GitHub, and GitHub users may
-   fork the repository on GitHub, only to the extent required by the GitHub
-   Terms of Service. A fork does not grant any further right.
+   "Ombra-Net" means Ombra Studios, the owner of the GitHub account
+   Ombra-Studios, publishing RED4ext-MP under the name Ombra-Net. Ombra-Net is
+   the owner and licensor of the Software.
 
-4. Prohibited use. Without the prior written permission of Ombra Studios you
-   may not, in whole or in part:
-   a. use, run, install or deploy the Software, including on any CyberMP or
-      other game server or client;
-   b. copy, reproduce, modify, translate, adapt or create derivative works of
-      the Software;
-   c. distribute, publish, sublicense, sell, rent, lend or otherwise make the
-      Software available to any third party;
-   d. use the Software, or output produced by it, to train, fine-tune or
-      evaluate machine learning models;
-   e. remove or alter any copyright, license or attribution notice.
+   "You" means the individual or legal entity that accepts this license. When
+   you develop or operate a CyberMP Project as part of a team, community or
+   organization, "you" includes its members, staff and volunteers while they
+   work on that project. Each of them is bound by this license.
 
-5. Permissions. Requests for permission must be made to Ombra Studios through
-   https://github.com/Ombra-Studios. Any permission is valid only if it is in
-   writing and only for the scope it states.
+   "Software" means RED4ext-MP as published by Ombra-Net: its source code,
+   documentation, tests, tools (including the tools/cpp2js converter), built
+   bundles and generated files, and any modified version of them, in whole or
+   in part.
 
-6. Third-party components. Portions of the Software are derived from RED4ext
-   and RED4ext.SDK, Copyright (c) 2020 - present Octavian Dima, licensed under
-   the MIT License. Those portions remain under the MIT License to the extent
-   required by it, and its notice is reproduced in
-   docs/UPSTREAM-RED4ext-LICENSE.txt. Nothing in this license restricts the
-   rights granted by the MIT License for those portions. The Software is an
-   independent implementation and is not affiliated with or endorsed by
-   RED4ext, CyberMP, CD PROJEKT RED or Cyberpunk 2077, whose names and
-   trademarks belong to their respective owners.
+   "Official Source" means the Ombra-Net repositories under
+   https://github.com/Ombra-Studios, including
+   https://github.com/Ombra-Studios/RED4ext-MP-cpp2js, and any other channel
+   listed as official in the README at
+   https://github.com/Ombra-Studios/RED4ext-MP-cpp2js.
 
-7. Termination. Any use of the Software outside this license terminates every
-   right you may have under it, automatically and without notice.
+   "CyberMP Project" means a plugin, resource, game mode or server made for
+   CyberMP, the multiplayer platform for Cyberpunk 2077 (https://cyber.mp).
 
-8. No warranty. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
-   KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+   "Your Plugin" means code that you write yourself and that uses the Software
+   only through its public interfaces (the plugin API, the SDK types in sdk/
+   and the documented functions), without containing the Software or a
+   substantial part of it, except for:
+   a. copies of sdk/red4ext-mp.d.ts, and code adapted from examples/ or from
+      short excerpts of the documentation;
+   b. output that tools/cpp2js or tools/migrate.cjs generates from source code
+      you have the right to use, including the helper code and scaffolding
+      these tools insert ("Converter Helpers"). This license gives no rights in
+      third-party source code that you convert.
 
-9. Limitation of liability. IN NO EVENT SHALL OMBRA STUDIOS BE LIABLE FOR ANY
-   CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+   "Substantial part" means any complete file of the Software, or code, data
+   or documentation copied from it beyond short excerpts used in bug reports,
+   discussions or tutorials.
+
+   "Non-Commercial" means not intended for or directed toward commercial
+   advantage or monetary compensation. Monetization of any kind of a CyberMP
+   Project or server, of access to it, of advantages in it, of Your Plugin or
+   of the Software is commercial, including paid access, VIP or priority
+   slots, subscriptions, sale of in-game items or advantages, donations,
+   sponsorships and advertising. Being paid to develop, install or operate a
+   CyberMP Project that uses the Software is also commercial.
+
+   "Contribution" means a bug report, an idea for a fix, a patch, a pull
+   request or any other material that you submit to Ombra-Net through the
+   Official Source or any other channel Ombra-Net designates, including
+   private security reports.
+
+2. What you may do
+
+   As long as you comply with this license, Ombra-Net grants you a worldwide,
+   royalty-free, non-exclusive, non-transferable and non-sublicensable
+   license, which continues until it ends under section 9, to:
+
+   a. download the Software from the Official Source and keep copies of it,
+      including in private repositories and storage that only the people
+      covered by "you" and your hosting provider can access, for the purposes
+      in points b to g;
+   b. use and run the Software to develop, test and operate your
+      Non-Commercial CyberMP Projects, including on Non-Commercial CyberMP
+      servers that you operate. When players join such a server, the CyberMP
+      platform sends them the Software's client resource files; that
+      automatic transfer is permitted and is not redistribution. Players who
+      receive those files may use them only to play on that server through
+      CyberMP, and may not extract, copy or redistribute them;
+   c. modify the Software for those projects;
+   d. modify, run and test the Software to prepare Contributions to the
+      Official Source;
+   e. publish and distribute Your Plugin, provided that it does not include
+      the Software or a substantial part of it other than the material that
+      the definition of Your Plugin allows, it states that it requires
+      RED4ext-MP from the Official Source, its own terms do not grant any right
+      in the Software, and its distribution is Non-Commercial. That material,
+      including Converter Helpers, may be distributed only as part of Your
+      Plugin, and anyone who receives it may use it only as part of Your
+      Plugin and under the conditions of this license;
+   f. show, quote and discuss the Software, including short excerpts of its
+      code and documentation, in tutorials, videos, streams, articles, reviews
+      and support discussions, whether or not they are monetized, as long as
+      you do not publish a substantial part of it and you name
+      "RED4ext-MP by Ombra-Net" as the source;
+   g. share copies of the Software, including your modified version,
+      privately with the people covered by "you" and with the hosting provider
+      that runs your server, only for the Non-Commercial CyberMP Project you
+      work on together. This is not redistribution.
+
+3. What you may not do
+
+   Unless Ombra-Net gives you written permission, you may not:
+
+   a. redistribute the Software or a modified version of it, in whole or in
+      substantial part, including as copies, mirrors, re-uploads, packages,
+      archives, bundles, modpacks or downloads hosted outside the Official
+      Source, except as allowed by points 2.b, 2.e, 2.g and section 4. A tool
+      that downloads unmodified copies directly from the Official Source is
+      not redistribution;
+   b. publish patches, diffs, scripts or other material that reproduce or
+      recreate a modified version of the Software, except Contributions to
+      the Official Source;
+   c. publish a fork of the Software or develop it as a separate version,
+      except as allowed by section 4;
+   d. use the Software for any purpose that is not Non-Commercial, or in a
+      CyberMP Project or server that is not Non-Commercial;
+   e. use the Software or any part of it, including tools/cpp2js, in or for
+      anything other than CyberMP Projects. Running the Software's tools and
+      tests on your own computer to develop a CyberMP Project or a
+      Contribution is not use outside CyberMP;
+   f. sell, rent, lend or sublicense the Software;
+   g. remove or alter copyright, license or attribution notices, including
+      the notice at the top of the built bundles, misrepresent the origin of
+      the Software, or present a modified version as an official Ombra-Net
+      release. Running a modified build that keeps the version and author
+      strings set by the build tools is not misrepresentation, unless you
+      claim that it is an official release;
+   h. use the names Ombra-Net or Ombra Studios, or their logos, to promote or
+      endorse your project, except to state factually that it uses
+      RED4ext-MP.
+
+4. Forks and pull requests on GitHub
+
+   The repository is public. GitHub's Terms of Service let GitHub users view
+   public repositories and fork them on GitHub, and this license does not take
+   those rights away. Any other use of a fork, including cloning or
+   downloading it outside GitHub, running or modifying the Software from it,
+   publishing releases or packages from it, or presenting it to others as a
+   source of the Software, is allowed only to prepare Contributions to the
+   Official Source. Ombra-Net asks that you delete a fork when you no longer
+   need it for a Contribution.
+
+5. Helping develop RED4ext-MP
+
+   Ombra-Net welcomes help from the CyberMP community: reports of bugs, ideas
+   for fixes and pull requests, as described in CONTRIBUTING.md. If you find
+   a security vulnerability, report it privately and do not publish its
+   details until Ombra-Net publishes a fix or 90 days have passed since your
+   report, whichever comes first.
+
+   By submitting a Contribution, you:
+
+   a. confirm that it is your own work or that you have the right to submit
+      it, and that it does not contain material under terms that conflict
+      with this license;
+   b. grant Ombra-Net a perpetual, worldwide, non-exclusive, royalty-free and
+      irrevocable license to use, reproduce, modify, distribute, sublicense
+      and relicense the Contribution, as part of the Software or otherwise.
+      For code from your own project that you include in a bug report only to
+      show a problem, this license covers only reproducing, testing and fixing
+      that problem, including in the Software's tests. For Contributions to
+      the Official Source on GitHub, this point is a separate agreement that
+      replaces the default rule in section D.6 of GitHub's Terms of Service;
+   c. agree that Ombra-Net may accept, change or decline any Contribution and
+      has no obligation to use it;
+   d. agree that Contributions are voluntary and unpaid, unless agreed
+      otherwise in writing;
+   e. to the extent the law allows, consent to Ombra-Net changing the
+      Contribution and to being credited only as described below.
+
+   Ombra-Net aims to credit each Contribution it uses, including a bug report
+   that leads to a fix, in the release notes of the Software, under the name
+   or handle the contributor chooses, unless the contributor asks not to be
+   named. A contributor may later ask to be left out of future release notes;
+   release notes already published are not changed. Asking to withdraw a
+   Contribution does not end the license in point b for material that
+   Ombra-Net has already received.
+
+6. Attribution
+
+   Keep this license file with every copy of the Software's source that you
+   keep, and keep the license notice at the top of the built bundles in every
+   installed copy of the red4ext_mp resource. If your CyberMP Project or
+   server has a public description or documentation, it must state
+   "Uses RED4ext-MP by Ombra-Net" with a link to the Official Source.
+
+7. Third-party components
+
+   Parts of the Software are adapted from RED4ext and RED4ext.SDK, Copyright
+   (c) 2020 - present Octavian Dima, under the MIT License, whose notice is
+   reproduced in docs/UPSTREAM-RED4ext-LICENSE.txt and at the top of the
+   built bundles. The original upstream material stays available from its
+   authors under the MIT License, and this license does not limit your rights
+   in that original material. Ombra-Net's translations, modifications and
+   additions, and the Software as a whole, are licensed only under this
+   license. The Software is an unofficial port and is not affiliated with or
+   endorsed by RED4ext, CyberMP, CD PROJEKT RED or Cyberpunk 2077, whose names
+   and trademarks belong to their respective owners.
+
+8. Ownership
+
+   Ombra-Net reserves all rights that this license does not expressly grant.
+   You keep the rights to the original code you write in Your Plugin.
+   Modifications you make to the Software remain subject to this license.
+
+9. Termination
+
+   If you breach this license, Ombra-Net may notify you. If it is your first
+   breach and you fix it within 30 days after the notice, your rights
+   continue. Otherwise they end when that period ends, or immediately for a
+   repeated breach. You must then stop using the Software and delete all
+   copies of it, including any fork. Sections 1, 3, 5, 7, 8, 9, 11, 12 and 13
+   continue to apply after your rights end.
+
+10. New versions of this license
+
+   Ombra-Net may publish new versions of this license. Each copy of the
+   Software is licensed under the version of this license included in that
+   copy.
+
+11. No warranty
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+
+12. Limitation of liability
+
+   IN NO EVENT SHALL OMBRA-NET OR OMBRA STUDIOS BE LIABLE FOR ANY CLAIM,
+   DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
    OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
    USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+13. Severability
+
+   If any provision of this license is unenforceable, the rest of it remains
+   in effect, and that provision applies to the extent the law allows.
+
+Permissions: requests for commercial use, use outside CyberMP or
+redistribution can be sent to Ombra-Net through an issue in the Official
+Source. A permission is valid only if Ombra-Net gives it in writing from the
+Ombra-Studios GitHub account, naming the recipient, the scope and the
+duration.

@@ -1,0 +1,36 @@
+name: Idee de fix
+description: Propune o soluție pentru o problemă din RED4ext-MP (Ombra-Net)
+title: "[Fix] "
+labels: ["fix-idea"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Nu e nevoie de cod: o explicație clară ajută la fel de mult. Dacă fixul privește o vulnerabilitate de securitate,
+        nu o descrie aici: cere întâi un canal privat, cum explică CONTRIBUTING.md. Vezi [CONTRIBUTING.md](https://github.com/Ombra-Studios/RED4ext-MP-cpp2js/blob/main/CONTRIBUTING.md).
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problema
+      description: Ce nu merge sau ce lipsește (link către issue-ul de bug, dacă există).
+    validations:
+      required: true
+  - type: textarea
+    id: cause
+    attributes:
+      label: Cauza bănuită
+      description: Fișier și linie, dacă le știi.
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Schimbarea propusă
+      description: Ce ar trebui schimbat și de ce. Menționează dacă folosește doar API-uri CyberMP documentate.
+    validations:
+      required: true
+  - type: checkboxes
+    id: license
+    attributes:
+      label: Licență
+      options:
+        - label: Accept secțiunea 5 din LICENSE (Ombra-Net Community License) pentru această contribuție.
+          required: true

@@ -1,3 +1,5 @@
+// RED4ext-MP SDK types by Ombra-Net. Ombra-Net Community License 1.0 (LICENSE): you may copy this file into Your
+// Plugin for type checking (section 1, "Your Plugin" a). https://github.com/Ombra-Studios/RED4ext-MP-cpp2js
 export type Stage = "onTweak" | "onInit" | "onGameLoaded";
 export type MainReason = 0 | 1;
 export type GameState = 0 | 1 | 2 | 3;

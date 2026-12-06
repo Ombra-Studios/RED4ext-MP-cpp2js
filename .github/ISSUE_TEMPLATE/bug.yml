@@ -1,0 +1,52 @@
+name: Bug
+description: Raportează o problemă în RED4ext-MP (Ombra-Net)
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Mulțumim că ajuți la dezvoltarea RED4ext-MP. Vezi [CONTRIBUTING.md](https://github.com/Ombra-Studios/RED4ext-MP-cpp2js/blob/main/CONTRIBUTING.md).
+        Nu publica aici detaliile unei vulnerabilități de securitate și nu pune parole, tokenuri sau date ale jucătorilor.
+  - type: input
+    id: version
+    attributes:
+      label: Versiuni
+      description: Versiunea RED4ext-MP (build-info.json sau logul serverului) și versiunea CyberMP.
+      placeholder: RED4ext-MP 0.2.0, CyberMP …
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Partea afectată
+      options:
+        - Server
+        - Client
+        - Loader de pluginuri
+        - API de plugin / SDK
+        - Convertor C++ → JS (tools/cpp2js)
+        - Documentație
+        - Altceva
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Pași de reproducere
+      description: Pașii exacți, ce te așteptai să se întâmple și ce s-a întâmplat.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log și fișiere relevante
+      description: Logul serverului sau consola F8, plugins.json, un plugin minimal sau, pentru convertor, fragmentul C++ și migration-report.md.
+      render: text
+  - type: checkboxes
+    id: license
+    attributes:
+      label: Licență
+      options:
+        - label: Accept secțiunea 5 din LICENSE (Ombra-Net Community License) pentru această contribuție.
+          required: true
