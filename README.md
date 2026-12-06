@@ -181,3 +181,10 @@ Testele Node folosesc mock CyberMP; nu s-a executat într-un CyberMP real.
 - https://docs.cyber.mp/guides/resources/exports/
 
 RED4ext este proiectul Octavian Dima / contributors. Licența upstream este inclusă ca referință. Implementare independentă, neafiliată cu RED4ext sau CyberMP.
+
+## Licență
+
+Copyright (c) 2026 Ombra Studios. Toate drepturile rezervate. Codul este public doar pentru vizualizare: folosirea,
+rularea, copierea, modificarea sau distribuirea lui cer acordul scris al Ombra Studios. Termenii compleți sunt în
+[LICENSE](LICENSE). Părțile derivate din RED4ext / RED4ext.SDK rămân sub licența MIT
+([docs/UPSTREAM-RED4ext-LICENSE.txt](docs/UPSTREAM-RED4ext-LICENSE.txt)).

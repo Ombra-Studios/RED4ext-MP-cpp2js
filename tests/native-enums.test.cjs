@@ -4,8 +4,9 @@ const fs=require('node:fs'),vm=require('node:vm'),path=require('node:path'),os=r
 const gen=require('../tools/gen-native-enums.cjs');
 const tablePath=path.join(__dirname,'..','src','native-enums.js');
 const load=text=>vm.runInNewContext(text+'\nRED4extMPNativeEnums',{});
-// Upstream clone used to produce src/native-enums.js (read-only). Override with RED4EXT_SDK_PATH.
-const UPSTREAM=process.env.RED4EXT_SDK_PATH||'C:/Users/ellob/AppData/Local/Temp/claude/d9921915886439c6/89cb82e4-fccc-470d-af23-01816403e874/scratchpad/upstream/RED4ext.SDK';
+// Upstream clone used to produce src/native-enums.js (read-only): RED4EXT_SDK_PATH, else a RED4ext.SDK clone next to
+// this repository. The comparison test is skipped when neither exists.
+const UPSTREAM=process.env.RED4EXT_SDK_PATH||path.join(__dirname,'..','..','RED4ext.SDK');
 const GEN=['include','RED4ext','Scripting','Natives','Generated'];
 const hdr=(body,ns)=>'#pragma once\n// clang-format off\n#include <cstdint>\nnamespace RED4ext\n{\n'+(ns?'namespace '+ns+' {\n':'')+body+(ns?'\n} // namespace '+ns:'')+'\n} // namespace RED4ext\n';
 const vals=e=>e.members.map(([n,v])=>[n,typeof v==='bigint'?v.toString():v]);

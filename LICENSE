@@ -1,0 +1,53 @@
+RED4ext-MP Proprietary License
+
+Copyright (c) 2026 Ombra Studios. All rights reserved.
+
+1. Ownership. The software in this repository, including its source code,
+   documentation, tests, tools and generated files (the "Software"), is owned
+   by Ombra Studios, except for the third-party portions listed in section 6.
+
+2. No license by publication. The Software is published for viewing only.
+   Making the repository public does not grant any license, express or
+   implied, other than the limited rights in section 3.
+
+3. Permitted use. You may view the Software on GitHub, and GitHub users may
+   fork the repository on GitHub, only to the extent required by the GitHub
+   Terms of Service. A fork does not grant any further right.
+
+4. Prohibited use. Without the prior written permission of Ombra Studios you
+   may not, in whole or in part:
+   a. use, run, install or deploy the Software, including on any CyberMP or
+      other game server or client;
+   b. copy, reproduce, modify, translate, adapt or create derivative works of
+      the Software;
+   c. distribute, publish, sublicense, sell, rent, lend or otherwise make the
+      Software available to any third party;
+   d. use the Software, or output produced by it, to train, fine-tune or
+      evaluate machine learning models;
+   e. remove or alter any copyright, license or attribution notice.
+
+5. Permissions. Requests for permission must be made to Ombra Studios through
+   https://github.com/Ombra-Studios. Any permission is valid only if it is in
+   writing and only for the scope it states.
+
+6. Third-party components. Portions of the Software are derived from RED4ext
+   and RED4ext.SDK, Copyright (c) 2020 - present Octavian Dima, licensed under
+   the MIT License. Those portions remain under the MIT License to the extent
+   required by it, and its notice is reproduced in
+   docs/UPSTREAM-RED4ext-LICENSE.txt. Nothing in this license restricts the
+   rights granted by the MIT License for those portions. The Software is an
+   independent implementation and is not affiliated with or endorsed by
+   RED4ext, CyberMP, CD PROJEKT RED or Cyberpunk 2077, whose names and
+   trademarks belong to their respective owners.
+
+7. Termination. Any use of the Software outside this license terminates every
+   right you may have under it, automatically and without notice.
+
+8. No warranty. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+   KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+
+9. Limitation of liability. IN NO EVENT SHALL OMBRA STUDIOS BE LIABLE FOR ANY
+   CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+   OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+   USE OR OTHER DEALINGS IN THE SOFTWARE.
