@@ -44,7 +44,10 @@ Ombra-Net poate accepta, modifica sau refuza orice contribuție.
 
 ## Vulnerabilități de securitate
 
-Nu publica detaliile unei vulnerabilități într-un issue public. Deschide un issue scurt, fără detalii tehnice, în care
-ceri un canal privat de contact; Ombra-Net îți răspunde acolo. Raportul privat este tot o contribuție (secțiunea 5 din
-LICENSE). Nu publica detaliile până când Ombra-Net publică un fix sau până trec 90 de zile de la raportul tău, oricare
-vine primul.
+Nu publica detaliile unei vulnerabilități într-un issue public. Raportează-o privat, din tab-ul **Security** al
+repozitoriului, cu butonul **Report a vulnerability**:
+<https://github.com/Ombra-Studios/RED4ext-MP-cpp2js/security/advisories/new>. Raportul îl văd doar tu și Ombra-Net.
+Vezi și [SECURITY.md](SECURITY.md).
+
+Raportul privat este tot o contribuție (secțiunea 5 din LICENSE). Nu publica detaliile până când Ombra-Net publică un
+fix sau până trec 90 de zile de la raportul tău, oricare vine primul.

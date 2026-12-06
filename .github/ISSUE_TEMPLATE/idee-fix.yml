@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Nu e nevoie de cod: o explicație clară ajută la fel de mult. Dacă fixul privește o vulnerabilitate de securitate,
-        nu o descrie aici: cere întâi un canal privat, cum explică CONTRIBUTING.md. Vezi [CONTRIBUTING.md](https://github.com/Ombra-Studios/RED4ext-MP-cpp2js/blob/main/CONTRIBUTING.md).
+        nu o descrie aici: raporteaz-o privat din tab-ul Security (vezi SECURITY.md). Vezi [CONTRIBUTING.md](https://github.com/Ombra-Studios/RED4ext-MP-cpp2js/blob/main/CONTRIBUTING.md).
   - type: textarea
     id: problem
     attributes:

@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Mulțumim că ajuți la dezvoltarea RED4ext-MP. Vezi [CONTRIBUTING.md](https://github.com/Ombra-Studios/RED4ext-MP-cpp2js/blob/main/CONTRIBUTING.md).
-        Nu publica aici detaliile unei vulnerabilități de securitate și nu pune parole, tokenuri sau date ale jucătorilor.
+        Nu publica aici detaliile unei vulnerabilități de securitate (raporteaz-o privat din tab-ul Security, vezi SECURITY.md) și nu pune parole, tokenuri sau date ale jucătorilor.
   - type: input
     id: version
     attributes:

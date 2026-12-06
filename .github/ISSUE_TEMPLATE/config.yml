@@ -4,5 +4,5 @@ contact_links:
     url: https://github.com/Ombra-Studios/RED4ext-MP-cpp2js/blob/main/LICENSE
     about: Citește licența înainte de a folosi sau contribui la RED4ext-MP.
   - name: Vulnerabilități de securitate
-    url: https://github.com/Ombra-Studios/RED4ext-MP-cpp2js/blob/main/CONTRIBUTING.md#vulnerabilități-de-securitate
-    about: Nu publica detaliile; urmează pașii din CONTRIBUTING.md pentru un canal privat.
+    url: https://github.com/Ombra-Studios/RED4ext-MP-cpp2js/security/advisories/new
+    about: Raportează privat o vulnerabilitate; nu deschide un issue public (vezi SECURITY.md).
