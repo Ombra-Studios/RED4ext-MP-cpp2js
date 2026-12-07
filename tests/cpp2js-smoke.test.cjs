@@ -69,6 +69,12 @@ test('mapping table is data-driven and v0.3.0 rows stay disabled for v0.2.0', ()
     assert.equal(v3.enabled(id), true, id);
     assert.match(v2.future(id), /0\.3\.0/);
   }
+  // The capabilities these rows require are the ones the 0.3.x runtime reports for the class catalog (src/core.js).
+  const coreSource = src('core.js');
+  for (const [id, cap] of [['natives.GetClass', 'classCatalog'], ['natives.ExecuteStaticFunction', 'staticCalls'], ['natives.New', 'constructors']]) {
+    assert.ok(ROWS.find(r => r.id === id).caps.includes(cap), id + ' requires ' + cap);
+    assert.ok(coreSource.includes(cap + ':live('), cap + ' is a capability of the runtime');
+  }
 });
 
 test('runtime version table matches src/sdk-values.js', () => {
@@ -119,6 +125,26 @@ test('natives fixture maps game calls, variants, TweakDB and script paths; stati
   // With the v0.3.0 rows enabled the static call becomes ExecuteStaticFunction (data-driven extension).
   const v3 = convertProject(fixture('natives'), {pluginId: 'garden', target: '0.3.0'});
   assert.ok(v3.code.includes('__sdk.natives.ExecuteStaticFunction("gameDebugHelpers", "Dump", 1)'));
+  // A static class call needs the packaged MpClasses catalog: the module requires the capability, so a loader
+  // without the catalog refuses it, and the report says what the call needs.
+  assert.ok(v3.report.requiresCapabilities.includes('staticCalls')); assert.ok(!r.report.requiresCapabilities.includes('staticCalls'));
+  const staticSite = v3.report.adapted.find(a => a.row === 'natives.ExecuteStaticFunction');
+  assert.ok(staticSite && /MpClasses catalog/.test(staticSite.reason), 'the adapted call is listed with its note');
+  assert.equal(v3.report.summary.untranslatedSites, r.report.summary.untranslatedSites - 1, 'one site less is untranslated');
+});
+
+test('the default target of tools/migrate.cjs is the runtime version of this repository', () => {
+  const version = require('../package.json').version;
+  assert.match(fs.readFileSync(path.join(ROOT, 'tools', 'migrate.cjs'), 'utf8'), /runtimeVersion:version,target:options\.target\|\|version/);
+  const out = convertProject(fixture('natives'), {pluginId: 'garden', runtimeVersion: version, target: version});
+  // 0.3.0 and later: the rows of the class API are enabled without --target
+  assert.ok(out.code.includes('__sdk.natives.ExecuteStaticFunction("gameDebugHelpers", "Dump", 1)'));
+  assert.ok(out.report.requiresCapabilities.includes('staticCalls'));
+  assert.ok(out.code.includes('minRuntimeVersion: ' + JSON.stringify(version)) || out.code.includes('minRuntimeVersion = ' + JSON.stringify(version)));
+  // an older target leaves the call untranslated but the module still needs this runtime (its helpers are this version's)
+  const older = convertProject(fixture('natives'), {pluginId: 'garden', runtimeVersion: version, target: '0.2.0'});
+  assert.ok(!older.code.includes('ExecuteStaticFunction("gameDebugHelpers"')); assert.ok(!older.report.requiresCapabilities.includes('staticCalls'));
+  assert.ok(older.code.includes('minRuntimeVersion: ' + JSON.stringify(version)) || older.code.includes('minRuntimeVersion = ' + JSON.stringify(version)));
 });
 
 test('legacy 0.x fixture: DllMain/Load/PostLoad/Unload are wired into Main and marked partial', () => {

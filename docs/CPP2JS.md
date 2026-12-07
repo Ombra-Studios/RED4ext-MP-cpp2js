@@ -1,7 +1,7 @@
 # cpp2js: conversie RED4ext C++ → module JS RED4ext-MP
 
 `tools/cpp2js` citește sursele C++ ale unui plugin RED4ext (`.cpp`, `.hpp`, `.h`, `.cc`, `.inl`) și scrie un modul
-de plugin RED4ext-MP (`plugins/<id>/client.js`) care folosește doar API-ul acestei versiuni (0.2.0). Conversia este
+de plugin RED4ext-MP (`plugins/<id>/client.js`) care folosește doar API-ul versiunii din acest depozit (acum 0.3.1). Conversia este
 text-la-text: sursele nu sunt compilate, încărcate sau executate, iar fișierele originale rămân neschimbate.
 
 Convertorul nu promite o portare automată completă. Promite altceva: nimic nu reușește în tăcere. Fiecare construcție
@@ -14,13 +14,14 @@ sugerat. Modulele generate rămân dezactivate (`enabled:false`) în `plugins.fr
 ```powershell
 node tools/migrate.cjs "C:/Mods/SursaPlugin" ombra_lantern "C:/Mods/ombra-lantern-port"
 node tools/migrate.cjs --scaffold-only "C:/Mods/SursaPlugin" ombra_lantern "C:/Mods/ombra-lantern-scaffold"
-node tools/migrate.cjs --target 0.3.0 "C:/Mods/SursaPlugin" ombra_lantern "C:/Mods/ombra-lantern-v03"
+node tools/migrate.cjs --target 0.2.0 "C:/Mods/SursaPlugin" ombra_lantern "C:/Mods/ombra-lantern-fara-randuri-noi"
 ```
 
 - Fără opțiuni: conversie (implicit). `server.js` rămâne scheletul vechi, care refuză încărcarea.
 - `--scaffold-only`: comportamentul vechi, doar schelete dezactivate.
-- `--target <versiune>`: activează rândurile din tabelul de mapare marcate cu o versiune mai nouă (vezi mai jos).
-  Folosește-l doar pentru runtime-ul pe care îl ai efectiv.
+- `--target <versiune>`: versiunea de RED4ext-MP pentru care se aleg rândurile din tabelul de mapare. Implicit este
+  versiunea acestui depozit; rândurile marcate cu o versiune mai nouă decât ținta sunt ignorate (vezi mai jos). Cu o
+  țintă mai veche modulul cere tot runtime-ul acestui depozit, pentru că funcțiile ajutătoare inserate sunt ale lui.
 
 Din cod: `require('./tools/cpp2js/index.cjs').convert({'Main.cpp': '...'}, {id: 'ombra_lantern'})` întoarce
 `{modules: {client}, report, markdown, stubs}`.
@@ -318,9 +319,11 @@ Nicio intrare netradusă din raport nu rămâne fără efect: fiecare `fișier:l
 
 Modulul generat cere în `Query().requiresCapabilities` capabilitățile rândurilor folosite (de exemplu `rttiSystem`,
 `gameLifecycle`, `runningTicks`, `gameCalls`, `nativeFunctionBinding`, `namedHooks`). Loader-ul refuză clar pluginul dacă
-lipsește una. `Query().minRuntimeVersion` este cea mai nouă versiune `since` dintre rândurile folosite: un modul
-convertit cu `--target 0.3.0` care folosește `natives.ExecuteStaticFunction` cere 0.3.0, deci un loader 0.2.0 îl
-refuză la încărcare, în loc să eșueze mai târziu cu un `TypeError`.
+lipsește una. Un apel static de clasă (`natives.ExecuteStaticFunction`) cere în plus `staticCalls`: catalogul
+MpClasses trebuie împachetat în resursă (`npm run gen:mpclasses`, apoi `npm run build`), altfel loader-ul refuză
+modulul. `Query().minRuntimeVersion` este cea mai nouă dintre versiunea acestui depozit și versiunile `since` ale
+rândurilor folosite, deci un loader mai vechi refuză modulul la încărcare, în loc să eșueze mai târziu cu un
+`TypeError`.
 
 În raport, numărul de avertismente și de locuri netraduse pe funcție se adună exact la totalurile din `summary`: locurile
 înregistrate în afara unei funcții (operatori `= delete` sau `= default`, uniuni) au propria intrare în `functions`
@@ -330,12 +333,18 @@ refuză la încărcare, în loc să eșueze mai târziu cu un `TypeError`.
 
 Tabelul din `mappings.cjs` este singura sursă a mapărilor. Fiecare rând are `id`, `kind`, `keys`, `status`, `emit`
 (șablon sau handler), `caps` și `since`. Rândurile cu `since` mai nou decât ținta sunt ignorate, dar textul lor apare ca
-sugestie în raport. În 0.2.0 există deja, dezactivate, rândurile `natives.GetClass`, `natives.New` și
-`natives.ExecuteStaticFunction`; cu `--target 0.3.0`, `ExecuteFunction("gameDebugHelpers", "Dump", nullptr, 1)` devine
-`sdk.natives.ExecuteStaticFunction("gameDebugHelpers", "Dump", 1)`. Un API nou înseamnă un rând nou în tabel și, doar
-dacă forma apelului o cere, un handler nou în `translate.cjs`.
+sugestie în raport. Rândurile `natives.GetClass`, `natives.New` și `natives.ExecuteStaticFunction` au `since: '0.3.0'`.
+De când portul din acest depozit este la 0.3.1 ele sunt active implicit: `ExecuteFunction("gameDebugHelpers", "Dump",
+nullptr, 1)` devine `sdk.natives.ExecuteStaticFunction("gameDebugHelpers", "Dump", 1)`, iar cu `--target 0.2.0` rămâne
+loc netradus. `natives.GetClass` și `natives.New` sunt deocamdată doar sugestii în raport, nu schimbă codul generat.
+Un API nou înseamnă un rând nou în tabel și, doar dacă forma apelului o cere, un handler nou în `translate.cjs`.
 
 ## Evaluare
+
+Evaluarea de mai jos a fost făcută cu portul la 0.2.0 (echivalentul lui `--target 0.2.0` de acum). Cu ținta implicită
+de acum, apelurile statice de clasă nu mai sunt locuri netraduse, deci cifrele pluginurilor care au astfel de apeluri
+sunt puțin mai bune decât cele din tabel. Restul tabelului de mapare (citările de fișier și linie, mesajele care
+pomenesc registrul RTTI din 0.2.0) nu a fost încă reverificat față de sursele 0.3.1.
 
 Corpusul de evaluare (6 pluginuri reale cu licență MIT și cele 6 exemple din RED4ext.SDK) a fost doar citit, niciodată
 compilat sau rulat; fixture-urile din `tests/fixtures/cpp2js` sunt sintetice. Toate modulele generate se parsează.

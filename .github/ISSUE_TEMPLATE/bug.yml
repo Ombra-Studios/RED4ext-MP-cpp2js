@@ -13,7 +13,7 @@ body:
     attributes:
       label: Versiuni
       description: Versiunea RED4ext-MP (build-info.json sau logul serverului) și versiunea CyberMP.
-      placeholder: RED4ext-MP 0.2.0, CyberMP …
+      placeholder: RED4ext-MP 0.3.1, CyberMP …
     validations:
       required: true
   - type: dropdown

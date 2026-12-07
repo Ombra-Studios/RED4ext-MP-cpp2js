@@ -512,7 +512,7 @@ function engineClass(name, where) {
   return new Proxy(facade, {get: (t, k) => {
     if (typeof k === "symbol") return undefined;
     if (Object.prototype.hasOwnProperty.call(t, k)) return t[k];
-    return untranslated(where, "engine RTTI class member \\"" + String(k) + "\\" of " + name, name, "sdk.natives.ExecuteFunction(obj, name, ...args); natives.GetClass is planned for RED4ext-MP 0.3.0");
+    return untranslated(where, "engine RTTI class member \\"" + String(k) + "\\" of " + name, name, "sdk.natives.ExecuteFunction(obj, name, ...args); sdk.natives.GetClass(name) of RED4ext-MP 0.3.0 gives the class wrapper (statics, New) when the MpClasses catalog is packaged");
   }, set: (_, k) => untranslated(where, "engine RTTI class write \\"" + String(k) + "\\"", name, null)});
 }
 function getClass(name, where) { return classRegistry.get(name) || engineClass(name, where); }`);

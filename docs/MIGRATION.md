@@ -56,8 +56,8 @@ vechi, `blockers` conține o intrare `status: "conversion-skipped"`, iar `conver
 transmite directorul cu sursele proprii ale pluginului (de exemplu `src/`) sau folosește `--scaffold-only`.
 
 O declarație netradusă la nivelul fișierului (de exemplu un macro de înregistrare necunoscut) aruncă la începutul lui
-`Main(Load)`, înaintea codului pluginului. `Query().minRuntimeVersion` este cea mai nouă versiune cerută de API-urile
-folosite (0.3.0 cu `--target 0.3.0` când se folosesc rândurile 0.3.0).
+`Main(Load)`, înaintea codului pluginului. `Query().minRuntimeVersion` este cea mai nouă dintre versiunea acestui
+depozit și versiunile cerute de API-urile folosite.
 
 Scanarea offline semnalează în continuare fișiere binare, surse .reds, asseturi candidate și pattern-uri de cod
 precum hook-uri, acces la memorie, RTTI, TweakDB și dependențe. Scanarea este euristică; conversia este analiză de
