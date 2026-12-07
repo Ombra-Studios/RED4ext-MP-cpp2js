@@ -2,7 +2,7 @@
 const RED4extMP = (() => {
   const EMainReason = Object.freeze({Load:0, Unload:1});
   const API_VERSION = 1;
-  const VERSION = "0.2.0";
+  const VERSION = "0.3.1";
   const EGameStateType = Object.freeze({BaseInitialization:0,Initialization:1,Running:2,Shutdown:3});
   const stateNames = Object.keys(EGameStateType);
   // Value-only version helpers; no dependency on executable metadata or process memory.
@@ -342,9 +342,14 @@ const RED4extMP = (() => {
   const getValues = () => sdkValues ??= createSdkValues(versions);
   const asyncKinds = ['AsyncFunction','GeneratorFunction','AsyncGeneratorFunction'];
   function createRuntime({side, mp, log=console, plugins=[], assets=[], bridge=null, ecsFactory=null, channelStore=null,
-    loaderConfig=null, isolatePlugins=false, sinks=null, faults=null, streams=null}) {
+    loaderConfig=null, isolatePlugins=false, sinks=null, faults=null, streams=null, mpClassesCatalog=null, allowTerminate=false,
+    gameVersionProbes=null}) {
     const callbacks = new Map(), stagesSeen = new Set();
     if(!["client","server"].includes(side))throw Error("Invalid runtime side");
+    if(typeof allowTerminate!=="boolean")throw Error("allowTerminate must be boolean");
+    // Embedder option (the packaged resource does not set it): game version probe chains replacing the default
+    // inkMenuScenario probe ([] disables it), see src/game-natives.js.
+    if(gameVersionProbes!==null&&!Array.isArray(gameVersionProbes))throw Error("gameVersionProbes must be an array or null");
     let stopped = false, started = false, lastStage = -1;
     const openStates = new Set(), shutdownStates = [], pendingLifecycle = [];
     let deliveringLifecycle = false;
@@ -357,6 +362,9 @@ const RED4extMP = (() => {
     const hashing = typeof RED4extMPHashing !== "undefined" ? RED4extMPHashing : null;
     const containers = typeof RED4extMPContainers !== "undefined" ? RED4extMPContainers : null;
     const nativeEnums = typeof RED4extMPNativeEnums !== "undefined" ? RED4extMPNativeEnums : null;
+    // Opt-in at build time (RED4EXT_MP_NATIVE_CLASSES=1, tools/build.cjs): engine class metadata, never instances.
+    const nativeClasses = typeof RED4extMPNativeClasses !== "undefined" ? RED4extMPNativeClasses : null;
+    const scriptModel = typeof RED4extMPScriptModel !== "undefined" ? RED4extMPScriptModel : null;
     const values = getValues();
     const errors=[];
     const journal = faults ?? (typeof createFaultJournal === "function" ? createFaultJournal({side, sink:{log(){}}}) : null);
@@ -375,33 +383,76 @@ const RED4extMP = (() => {
       if(!client)throw Error("Game natives are client-only");
       if(!allowed.some(s=>stagesSeen.has(s)))throw Error("Game stage not ready");
     };
-    const rttiRegistry = typeof createRttiRegistry === "function" ? createRttiRegistry({hashing, engineEnums:nativeEnums}) : null;
+    const rttiRegistry = typeof createRttiRegistry === "function" ? createRttiRegistry({hashing, engineEnums:nativeEnums, engineClasses:nativeClasses}) : null;
+    const layouts = typeof createEngineLayouts === "function" ? createEngineLayouts({hashing, side, mp, requireStage:stageReady}) : null;
     const natives = typeof createGameNatives === "function"
-      ? createGameNatives({side, mp, report, requireStage:stageReady, hashing, values, rtti:rttiRegistry?.system ?? null}) : null;
+      ? createGameNatives({side, mp, report, requireStage:stageReady, hashing, values, rtti:rttiRegistry?.system ?? null, flatValues:layouts?.FlatValues ?? null, versionProbes:gameVersionProbes}) : null;
+    // MpClasses (src/natives-classes.js): the catalog is an opt-in build artifact (npm run gen:mpclasses). Its flags are
+    // copied only after preload() validated it; a rejected catalog leaves them false and every call throws.
+    const classes = typeof createNativesClasses === "function"
+      ? createNativesClasses({side, mp, requireStage:stageReady, catalog:client ? mpClassesCatalog : null}) : null;
+    let classCatalogReady = false;
+    if (classes && client && mpClassesCatalog !== null && mpClassesCatalog !== undefined) {
+      try { classes.preload(); classCatalogReady = true; }
+      catch (e) { (log.warn||log.log).call(log, "[RED4ext-MP] MpClasses catalog rejected: " + String(e && e.message || e).slice(0, 300)); }
+    }
+    const facades = typeof createGameFacades === "function"
+      ? createGameFacades({side, mp, report, requireStage:stageReady, allowTerminate}) : null;
+    // Client only (tools/build.cjs SIDE_FIRST.client): every depot call throws on the server.
+    const depot = client && typeof createResourceDepot === "function" ? createResourceDepot({side, mp, hashing, assets}) : null;
     const scriptRegistry = typeof createScriptRegistry === "function"
       ? createScriptRegistry({assets, report, logWarn:m=>(log.warn||log.log).call(log,m)}) : null;
     const nat = natives?.capabilities ?? {};
+    const fac = facades?.capabilities ?? {}, cls = classes?.capabilities ?? {};
     // Server timers: setTimeout chains, https://docs.cyber.mp/guides/recipes/hotreload/
     const serverTimers = !client && typeof setTimeout === "function" && typeof clearTimeout === "function";
     // Client ticks: https://docs.cyber.mp/reference/client/api/global/mpclient/#settick and #cleartick
     const clientTicks = client && has(mp,"setTick") && has(mp,"clearTick");
     const serverStates = !client && typeof createGameStateSystem === "function"
       ? createGameStateSystem({side:"server", report, deliver:fn=>deliverLifecycle(fn), values:EGameStateType}) : null;
-    const capabilities=Object.freeze({binaryAbi:false,addressHooks:false,engineTypeRegistration:false,compiledAssets:true,
-      namedHooks:client&&["observeBefore","observeAfter","override"].every(n=>has(game,n)),
-      nativeTypes:client&&["getSingleton","toVariant","fromVariant"].every(n=>has(game,n)),
-      gameLifecycle:client&&stages.every(n=>has(game,n)),runningTicks:clientTicks,
-      tweakDB:client&&["getFlat","getRecord","getRecords","query","setFlat","setFlats","setFlatNoUpdate","updateRecord","createRecord"].every(n=>has(game?.TweakDB,n)),
+    // Flags derived from the host are accessors (live(...)): they read the host each time they are read. CyberMP binds
+    // mp.game.TweakDB at onTweak and the game classes and globals at onInit (https://docs.cyber.mp/guides/client/lifecycle/),
+    // after this object is created, also when the resource restarts in a loaded world. Measured on a real client (game
+    // 2.5): values computed here once stayed false for scriptGameInstance, tweakDB, pauseEvents, engineFacade,
+    // gameSystemFacade, savingLock and physicsTrace although the calls worked after the world loaded. A flag is false
+    // before its stage and true afterwards; CAPABILITY_STAGE below tells the loader which stage decides a requirement.
+    const live=get=>({live:get});
+    const ticksNow=()=>client&&has(mp,"setTick")&&has(mp,"clearTick");
+    const capabilitySpec={binaryAbi:false,addressHooks:false,engineTypeRegistration:false,compiledAssets:true,
+      namedHooks:live(()=>client&&["observeBefore","observeAfter","override"].every(n=>has(game,n))),
+      nativeTypes:live(()=>client&&["getSingleton","toVariant","fromVariant"].every(n=>has(game,n))),
+      gameLifecycle:live(()=>client&&stages.every(n=>has(game,n))),runningTicks:live(ticksNow),
+      tweakDB:live(()=>client&&["getFlat","getRecord","getRecords","query","setFlat","setFlats","setFlatNoUpdate","updateRecord","createRecord"].every(n=>has(game?.TweakDB,n))),
       rpc:!!bridge,services:true,localRTTI:true,typedValues:true,typedEvents:true,stateReplication:!!bridge,persistentState:!client&&!!bridge&&has(channelStore,"read")&&has(channelStore,"write"),entityComponents:!!ecs,
-      entityBridge:client?["Player","Vehicle","Ped","Object"].every(k=>has(mp.network,"get"+k+"GameId")&&has(mp.network,"get"+k+"Id")):["players","vehicles","peds","objects"].every(k=>has(mp[k],"exists")&&has(mp[k],"at")),
-      gameCalls:nat.gameCalls===true,scriptGameInstance:nat.scriptGameInstance===true,variants:nat.variants===true,
-      nativeFunctionBinding:nat.nativeFunctionBinding===true,systemUpdate:nat.systemUpdate===true,launchParameters:nat.launchParameters===true,
+      entityBridge:live(()=>client?["Player","Vehicle","Ped","Object"].every(k=>has(mp.network,"get"+k+"GameId")&&has(mp.network,"get"+k+"Id")):["players","vehicles","peds","objects"].every(k=>has(mp[k],"exists")&&has(mp[k],"at"))),
+      gameCalls:live(()=>nat.gameCalls===true),scriptGameInstance:live(()=>nat.scriptGameInstance===true),variants:live(()=>nat.variants===true),
+      nativeFunctionBinding:live(()=>nat.nativeFunctionBinding===true),systemUpdate:live(()=>nat.systemUpdate===true),launchParameters:live(()=>nat.launchParameters===true),
       // The game version is known only after onGameLoaded; see diagnostics().gameVersion.
       gameVersion:false,
       hashing:!!hashing,bigint:hashing?.capabilities?.bigint===true,sdkValues:true,containers:!!containers,
       weakRefs:containers?.capabilities?.weakRefs===true,nativeEnums:!!nativeEnums,rttiSystem:!!rttiRegistry,
-      jobs:!!containers&&(clientTicks||serverTimers),serverTicks:serverTimers,serverGameStates:!!serverStates&&serverTimers,
-      fileLogs:!client&&sinks?.counts?.().fileOutput===true,fileStreams:!client&&!!containers&&!!streams});
+      jobs:live(()=>!!containers&&(ticksNow()||serverTimers)),serverTicks:serverTimers,serverGameStates:!!serverStates&&serverTimers,
+      fileLogs:!client&&sinks?.counts?.().fileOutput===true,fileStreams:!client&&!!containers&&!!streams,
+      // v0.3.0 modules (false when the module is not bundled or the host function is missing).
+      nativeClasses:!!nativeClasses,engineLayouts:!!layouts,localizedText:layouts?.capabilities?.localizedText===true,
+      scriptReport:!!scriptModel,archiveIndex:depot?.capabilities?.indexFile===true,
+      classCatalog:live(()=>classCatalogReady&&cls.classCatalog===true),staticCalls:live(()=>classCatalogReady&&cls.staticCalls===true),
+      constructors:live(()=>classCatalogReady&&cls.constructors===true),scriptStack:live(()=>!!classes&&nat.gameCalls===true),
+      physicsTrace:live(()=>fac.trace===true),engineFacade:live(()=>fac.engineGlobals===true),engineTerminate:live(()=>fac.terminate===true),
+      gameSystemFacade:live(()=>fac.gameSystems===true),pauseEvents:live(()=>fac.pauseEvents===true),streamingWorldLoaded:live(()=>fac.streamingWorldLoaded===true),
+      savingLock:live(()=>fac.savingLock===true),entityFacade:live(()=>fac.entities===true),inkWidgets:live(()=>fac.widgets===true)};
+    const capabilities={};
+    for(const [name,value] of Object.entries(capabilitySpec)){
+      if(value!==null&&typeof value==="object"&&typeof value.live==="function")Object.defineProperty(capabilities,name,{enumerable:true,get:value.live});
+      else capabilities[name]=value;
+    }
+    Object.freeze(capabilities);
+    // The stage that binds what a capability needs: TweakDB at onTweak, game classes and globals at onInit. Until that
+    // stage was dispatched a false flag is undecided, so a plugin requiring it is loaded and checked again at the stage
+    // (plugin-loader.js deferCapabilityCheck). null: decided now (server, not stage-bound, or the stage already passed).
+    const CAPABILITY_STAGE={tweakDB:"onTweak",scriptGameInstance:"onInit",physicsTrace:"onInit",engineFacade:"onInit",
+      engineTerminate:"onInit",gameSystemFacade:"onInit",pauseEvents:"onInit",savingLock:"onInit"};
+    const capabilityStage=name=>client&&own(CAPABILITY_STAGE,name)&&!stagesSeen.has(CAPABILITY_STAGE[name])?CAPABILITY_STAGE[name]:null;
     const valueRegistry=makeValueRegistry();
     const pluginState=makePluginState({side,bridge,report,channelStore});
     const namedHooks = client ? createNamedHookRegistry(game, report) : null;
@@ -413,7 +464,7 @@ const RED4extMP = (() => {
     const loaderLog = sinks
       ? Object.fromEntries(["debug","info","warn","error","log"].map(l=>[l,m=>sinks.loader.log(l==="log"?"info":l,strip(m))]))
       : isolatePlugins ? log : Object.freeze({debug(){},info(){},warn(){},error(){},log(){}});
-    const loader = createPluginLoader({side, values, log:loaderLog, report, config:loaderConfig, capabilities,
+    const loader = createPluginLoader({side, values, log:loaderLog, report, config:loaderConfig, capabilities, capabilityStage,
       runtimeCheck: client && natives ? rt => natives.gameVersion.evaluate(rt) : null,
       validPluginId, parseVersion, compareSem, mpVersion:VERSION, isStopped:()=>stopped});
     const registration = loader.register(Array.from(plugins));
@@ -629,7 +680,17 @@ const RED4extMP = (() => {
       const installOverride = client && namedHooks && has(game,"override")
         ? (_owner, cls, method, callback) => { const token = hook("override", cls, method, callback); return () => release(token); }
         : undefined;
-      const gameNatives = natives ? natives.forPlugin(entry, requireActive, {onStage:queueStage, installOverride}) : null;
+      const baseNatives = natives ? natives.forPlugin(entry, requireActive, {onStage:queueStage, installOverride}) : null;
+      // ExecuteStaticFunction/GetClass/New and the limited CStack come from src/natives-classes.js (MpClasses catalog).
+      const classApi = classes ? classes.forPlugin(entry, requireActive, {natives:baseNatives}) : null;
+      const gameNatives = baseNatives && classApi ? Object.freeze({...baseNatives, ExecuteStaticFunction:classApi.ExecuteStaticFunction,
+        GetClass:classApi.GetClass, New:classApi.New, classCapabilities:classApi.capabilities}) : baseNatives;
+      const scriptModelApi = scriptModel ? scriptModel.forPlugin(requireActive) : null;
+      const scripting = classApi || scriptModelApi ? Object.freeze({Stack:classApi ? classApi.Stack : null,
+        ScriptReport:scriptModelApi ? scriptModelApi.ScriptReport : null, Scripted:scriptModelApi ? scriptModelApi.Scripted : null}) : null;
+      const gameFacades = facades ? facades.forPlugin(entry, requireActive) : null;
+      const engineLayouts = layouts ? layouts.forPlugin(entry, requireActive) : null;
+      const resourceDepot = depot ? depot.forPlugin(entry, requireActive) : null;
       const rttiSystem = rttiRegistry ? rttiRegistry.forPlugin(entry, requireActive, {report}) : null;
       const legacyHooking=Object.freeze({
         Attach:attach,
@@ -710,6 +771,7 @@ const RED4extMP = (() => {
             TweakDB:Object.freeze(tweak)
           }),
           hashing:sdkHashing, values, containers:sdkContainers, jobs, rttiSystem, natives:gameNatives, nativeEnums,
+          nativeClasses, scripting, facades:gameFacades, engineLayouts, resourceDepot,
           get fileStreams(){return getFileStreams();},
           onDispose:fn=>{requireActive();if(typeof fn!=="function")throw Error("Invalid cleanup");entry.cleanups.push(fn);}
         }
@@ -824,6 +886,14 @@ const RED4extMP = (() => {
       try { loader.deferRuntimeCheck(rt => natives.gameVersion.evaluate(rt)); }
       catch (error) { log.error("[RED4ext-MP] runtime check failed: " + String(error).slice(0, 300)); }
     }
+    // A plugin that requires a capability the host binds at a stage (CAPABILITY_STAGE) was loaded with the requirement
+    // pending. It is decided here, once the stage was dispatched and before the stage callbacks run: a plugin whose
+    // capability is still missing is unloaded and listed as incompatible, like a late runtime mismatch.
+    function checkStageCapabilities(index) {
+      if (!client) return;
+      try { loader.deferCapabilityCheck(stages.slice(0, index + 1)); }
+      catch (error) { log.error("[RED4ext-MP] capability check failed: " + String(error).slice(0, 300)); }
+    }
     function sessionEvent(name) { if (journal) { try { journal.sessionEvent(name); } catch (_) {} } }
     function dispatch(name) {
       const index = stages.indexOf(name);
@@ -836,6 +906,7 @@ const RED4extMP = (() => {
         lastStage = index;
         stagesSeen.add(name);
         sessionEvent(name);
+        checkStageCapabilities(index);
         if (name === 'onGameLoaded') checkGameRuntime();
         const list = callbacks.get(name) || [];
         callbacks.delete(name);
@@ -862,6 +933,8 @@ const RED4extMP = (() => {
       loader.unloadAll();
       namedHooks?.clear();
       natives?.stop();
+      classes?.stop();
+      facades?.stop();
       callbacks.clear();services.clear();pluginState.stop();valueRegistry.clear();ecs?.stop();rttiRegistry?.clear();
     }
     function start(){
@@ -903,7 +976,8 @@ const RED4extMP = (() => {
       config:loaderConfig&&typeof createLoaderConfig==="function"?(()=>{try{return [...createLoaderConfig().describe(loaderConfig)];}catch(_){return null;}})():null,
       gameVersion:natives?natives.diagnostics():null,runtimeInfo:runtimeInfo(),
       gameStates:serverStates?serverStates.counts():null,scripts:scriptRegistry?scriptRegistry.Snapshot():null,
-      rttiSystem:rttiRegistry?rttiRegistry.counts():null,logs:sinks?sinks.counts():null}),
+      rttiSystem:rttiRegistry?rttiRegistry.counts():null,logs:sinks?sinks.counts():null,
+      mpClasses:classes?classes.catalogInfo():null,facades:facades?facades.diagnostics():null}),
       list:()=>order.filter(isActive).map(e=>({...e.info})),get stopped(){return stopped;}});
   }
   return Object.freeze({createRuntime,EMainReason,EGameStateType,API_VERSION,VERSION,versions});

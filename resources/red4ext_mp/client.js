@@ -30,6 +30,8 @@
 (function(){
 "use strict";
 const packagedAssets = [];
+const packagedData = [];
+const buildOptions = {"nativeClasses":false};
 // CyberMP retains the registered JS function. A detached slot must not retain its plugin.
 function makeGameHookCallback(mode, slot, lifetime) {
   return (...args) => {
@@ -130,6 +132,174 @@ function createNamedHookRegistry(game, report) {
       overrides.clear();
     }
   };
+}
+
+// sdk.resource.Depot: ResourceDepot / Archive / ArchiveGroup (RED4ext.SDK ResourceDepot.hpp) over the
+// build-time index of this resource's .archive files (tools/archive-index.cjs). It is NOT the live engine
+// depot: base game archives, other resources and mods are not visible, so a hash outside the index is
+// unknown, never false. ResourceExists keeps the upstream bool contract only where it can: true inside the
+// index, a throw outside it (never a truthy or falsy guess); ResourceStatus answers "indexed" | "unknown".
+// RequestResource and GetAllocator stay unavailable.
+// Host API: mp.resources.loadFile(resourceName, path) and mp.resources.getCurrentName()
+// (https://docs.cyber.mp/reference/client/api/global/mpresources/). Archives reach the game through
+// resource.toml file[] (https://docs.cyber.mp/guides/resources/adding-resource-files/).
+function createResourceDepot({side, mp, hashing = null, assets = null, limits} = {}) {
+  if (side !== "client" && side !== "server") throw Error("Invalid resource depot side");
+  const lim = {archives: 256, entries: 2000000, textChars: 64 * 1024 * 1024};
+  if (limits !== undefined) {
+    if (!limits || typeof limits !== "object") throw Error("Invalid depot limits");
+    for (const k of Object.keys(limits)) {
+      if (!Object.prototype.hasOwnProperty.call(lim, k) || !Number.isSafeInteger(limits[k]) || limits[k] < 1) throw Error("Invalid depot limit: " + k);
+      lim[k] = Math.min(lim[k], limits[k]);
+    }
+  }
+  const client = side === "client";
+  const has = (o, n) => typeof o?.[n] === "function";
+  const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+  const declared = Array.isArray(assets) ? new Set(assets.filter(a => typeof a === "string")) : null;
+  // ArchiveScope (ResourceDepot.hpp), values copied exactly.
+  const ArchiveScope = Object.freeze({Invalid: 0, Content: 1, DLC: 2, Patch: 3, Mod: 6});
+  const capabilities = Object.freeze({
+    // https://docs.cyber.mp/reference/client/api/global/mpresources/ (loadFile, getCurrentName)
+    indexFile: client && has(mp?.resources, "loadFile") && has(mp?.resources, "getCurrentName"),
+    pathLookup: has(hashing?.ResourcePath, "HashSanitized"),
+    liveDepot: false, requestResource: false
+  });
+  const U64 = /^(0|[1-9][0-9]{0,19})$/;
+  const U64_MAX = "18446744073709551615";
+  const isU64 = s => typeof s === "string" && U64.test(s) && (s.length < 20 || s <= U64_MAX);
+  const count = v => v === null || (Number.isSafeInteger(v) && v >= 0);
+  const plainObject = (v, what) => {
+    if (!v || typeof v !== "object" || Array.isArray(v)) throw Error("Invalid archive index: " + what);
+    const p = Object.getPrototypeOf(v);
+    if (p !== null && Object.getPrototypeOf(p) !== null) throw Error("Invalid archive index: " + what);
+    return v;
+  };
+
+  // Validates the tools/archive-index.cjs format and returns a frozen lookup model.
+  function compile(index) {
+    plainObject(index, "root");
+    for (const k of Object.keys(index)) if (!["format", "kind", "hash", "archives", "entries", "names"].includes(k)) throw Error("Invalid archive index: unknown field " + k);
+    if (index.format !== 1 || index.kind !== "red4ext-mp-archive-index") throw Error("Invalid archive index: format");
+    if (!Array.isArray(index.archives) || index.archives.length > lim.archives) throw Error("Invalid archive index: archives");
+    if (!Array.isArray(index.entries) || index.entries.length > lim.entries) throw Error("Invalid archive index: entries");
+    const archives = index.archives.map((a, i) => {
+      plainObject(a, "archive " + i);
+      if (typeof a.path !== "string" || !a.path.startsWith("assets/") || !/\.archive$/i.test(a.path) || a.path.includes("\\") ||
+        a.path.split("/").some(s => !s || s === "." || s === "..")) throw Error("Invalid archive index: archive path " + i);
+      if (!Number.isSafeInteger(a.version) || !Number.isSafeInteger(a.files) || a.files < 0) throw Error("Invalid archive index: archive " + a.path);
+      if (declared === null) throw Error("Packaged asset list unavailable: cannot check " + a.path);
+      if (!declared.has(a.path)) throw Error("Index archive not declared in assets.json: " + a.path);
+      return Object.freeze({path: a.path, version: a.version, files: a.files, sha256: typeof a.sha256 === "string" ? a.sha256 : null});
+    });
+    if (new Set(archives.map(a => a.path)).size !== archives.length) throw Error("Invalid archive index: duplicate archive");
+    const byHash = new Map(), perArchive = archives.map(() => 0);
+    for (const e of index.entries) {
+      if (!Array.isArray(e) || e.length !== 4 || !isU64(e[0]) || !Number.isInteger(e[1]) || e[1] < 0 || e[1] >= archives.length || !count(e[2]) || !count(e[3])) {
+        throw Error("Invalid archive index: entry");
+      }
+      let list = byHash.get(e[0]);
+      if (!list) byHash.set(e[0], list = []);
+      if (list.some(x => x.archive === e[1])) throw Error("Invalid archive index: duplicate entry " + e[0]);
+      list.push(Object.freeze({archive: e[1], size: e[2], zsize: e[3]}));
+      perArchive[e[1]]++;
+    }
+    archives.forEach((a, i) => { if (perArchive[i] !== a.files) throw Error("Invalid archive index: entry count of " + a.path); });
+    const names = new Map();
+    if (index.names !== undefined) {
+      plainObject(index.names, "names");
+      for (const [h, p] of Object.entries(index.names)) {
+        if (!isU64(h) || typeof p !== "string" || !p.length || p.length > 512 || !byHash.has(h)) throw Error("Invalid archive index: name " + h);
+        names.set(h, p);
+      }
+    }
+    return {archives, byHash, names};
+  }
+
+  function forPlugin(entry, requireActive) {
+    if (!entry || !entry.info || typeof entry.info.id !== "string") throw Error("Invalid plugin entry");
+    if (typeof requireActive !== "function") throw Error("Invalid requireActive");
+    const id = entry.info.id;
+    const state = {live: true, index: null};
+    if (!Array.isArray(entry.cleanups)) throw Error("Invalid plugin entry");
+    entry.cleanups.push(() => { state.live = false; state.index = null; });
+    // Methods that change plugin state take the plugin handle (strict); lookups do not, like upstream.
+    const check = (handle, strict = false) => {
+      if (!client) throw Error("Resource depot is client-only");
+      requireActive();
+      if (!state.live) throw Error("Plugin inactive or resource stopped");
+      if ((strict || handle !== undefined) && handle !== id) throw Error("Invalid plugin handle");
+    };
+    const loaded = () => { if (!state.index) throw Error("Archive index not loaded"); return state.index; };
+    const hashOf = path => {
+      if (typeof path !== "string" || path.includes("\0") || path.length > 4096) throw Error("Invalid resource path");
+      if (!capabilities.pathLookup) throw Error("ResourcePath hashing unavailable");
+      return hashing.ResourcePath.HashSanitized(path); // ResourcePath.hpp HashSanitized port (src/hashing.js)
+    };
+    const normHash = hash => {
+      if (typeof hash === "bigint") hash = hash.toString();
+      if (!isU64(hash)) throw Error("Resource hash must be a canonical uint64 decimal string");
+      return hash;
+    };
+    const status = hash => (loaded().byHash.has(hash) ? "indexed" : "unknown");
+    const exists = hash => {
+      if (status(hash) === "indexed") return true;
+      throw Error("ResourceExists outside the resource index is unknown: " + hash + " (use ResourceStatus)");
+    };
+    const entriesOf = hash => {
+      const ix = loaded();
+      return (ix.byHash.get(hash) || []).map(e => Object.freeze({hash, path: ix.names.get(hash) ?? null, archive: ix.archives[e.archive].path, size: e.size, zsize: e.zsize}));
+    };
+    const unavailable = what => () => { check(); throw Error(what + " unavailable: CyberMP documents no live ResourceDepot API"); };
+    const depotView = () => {
+      const ix = loaded();
+      const archives = Object.freeze(ix.archives.map(a => Object.freeze({instance: null, asyncHandle: null, path: a.path})));
+      return Object.freeze({
+        // One group: the archives of this resource. scope is null: docs.cyber.mp does not document how
+        // resource.toml file[] archives are mounted, so no ArchiveScope value is claimed.
+        groups: Object.freeze(archives.length ? [Object.freeze({archives, basePath: null, scope: null})] : []),
+        rootPath: null, hasModArchives: archives.length > 0,
+        ResourceExists: path => { check(); return exists(hashOf(path)); },
+        ResourceExistsByHash: hash => { check(); return exists(normHash(hash)); },
+        ResourceStatus: path => { check(); return status(hashOf(path)); },
+        ResourceStatusByHash: hash => { check(); return status(normHash(hash)); },
+        RequestResource: unavailable("RequestResource"),
+        GetAllocator: unavailable("GetAllocator")
+      });
+    };
+    return Object.freeze({
+      capabilities, ArchiveScope,
+      // Reads the JSON index shipped inside the resource: mp.resources.loadFile(resourceName, path).
+      LoadIndex(handle, options = {}) {
+        check(handle, true);
+        if (!options || typeof options !== "object") throw Error("Invalid LoadIndex options");
+        if (!capabilities.indexFile) throw Error("CyberMP API unavailable: mp.resources.loadFile");
+        const resource = options.resource ?? mp.resources.getCurrentName();
+        const path = options.path ?? "archive-index.json";
+        if (typeof resource !== "string" || !resource.length) throw Error("Invalid resource name");
+        if (typeof path !== "string" || !path.length || path.includes("\\") || path.split("/").some(s => !s || s === "." || s === "..")) throw Error("Invalid index path");
+        const text = mp.resources.loadFile(resource, path);
+        if (typeof text !== "string" || !text.length) throw Error("Archive index file empty or unreadable: " + path);
+        if (text.length > lim.textChars) throw Error("Archive index file too large"); // UTF-16 code units
+        let parsed;
+        try { parsed = JSON.parse(text); } catch (error) { throw Error("Archive index is not JSON: " + String(error.message || error)); }
+        state.index = compile(parsed);
+        return state.index.archives.length;
+      },
+      // Uses an index object passed directly (for example from the plugin configuration).
+      UseIndex(handle, index) { check(handle, true); state.index = compile(index); return state.index.archives.length; },
+      IsLoaded() { check(); return state.index !== null; },
+      Get() { check(); return depotView(); },
+      ResourceExists(path) { check(); return exists(hashOf(path)); },
+      ResourceExistsByHash(hash) { check(); return exists(normHash(hash)); },
+      ResourceStatus(path) { check(); return status(hashOf(path)); },
+      ResourceStatusByHash(hash) { check(); return status(normHash(hash)); },
+      FindEntries(path) { check(); return entriesOf(hashOf(path)); },
+      FindEntriesByHash(hash) { check(); return entriesOf(normHash(hash)); },
+      ListArchives() { check(); return loaded().archives.map(a => ({...a})); }
+    });
+  }
+  return Object.freeze({capabilities, ArchiveScope, forPlugin, validateIndex: index => { compile(index); return true; }});
 }
 
 // The server and client bundles share this formatter. The Windows target uses LLP64.
@@ -3810,9 +3980,10 @@ const RED4extMPNativeEnums = (() => {
 })();
 
 // Local RED4ext-shaped RTTI system (CRTTISystem facade). Pure JS: no host calls, no engine memory.
-// Everything registered here is invisible to REDengine; engine type lookups return null like upstream nullptr.
+// Everything registered here is invisible to REDengine; engine type lookups return null like upstream nullptr, except the
+// read-only engine enum (src/native-enums.js) and, when bundled, engine class metadata views (src/native-classes.js).
 // Upstream reference: RED4ext.SDK include/RED4ext/{RTTISystem,RTTITypes,RTTI/IType,Scripting/*,Dump/Reflection}.hpp
-function createRttiRegistry({hashing = null, engineEnums = null, limits} = {}) {
+function createRttiRegistry({hashing = null, engineEnums = null, engineClasses = null, limits} = {}) {
   const lim = {types: 2048, functions: 2048, properties: 256, depth: 8, params: 32, arrayLength: 4096, nodes: 65536};
   if (limits !== undefined) {
     if (!limits || typeof limits !== "object") throw Error("Invalid RTTI limits");
@@ -3978,6 +4149,21 @@ function createRttiRegistry({hashing = null, engineEnums = null, limits} = {}) {
     } catch (_) { return null; }
     engineCache.set(name, rec);
     return rec;
+  }
+  // Engine class/bitfield metadata (RED4extMPNativeClasses.TypeOf, opt-in at build). Read-only frozen views with
+  // IsEngine: true; Construct/GetValue and friends throw there. Only exact engine names; never part of compound types.
+  function engineClass(name, rtti) {
+    if (!engineClasses || typeof engineClasses.TypeOf !== "function" || !validName(name)) return null;
+    let v = null;
+    try { v = engineClasses.TypeOf(name); } catch (_) { v = null; }
+    if (!v || typeof v.GetType !== "function" || typeof v.GetName !== "function" || v.GetName() !== name) return null;
+    return rtti === undefined || v.GetType() === rtti ? v : null;
+  }
+  function engineClassByAlias(alias, rtti) {
+    if (!engineClasses || typeof engineClasses.get !== "function" || !validName(alias)) return null;
+    let e = null;
+    try { e = engineClasses.get(alias); } catch (_) { e = null; }
+    return e && e.alias === alias && typeof e.name === "string" ? engineClass(e.name, rtti) : null;
   }
   function permitted(ctx, rec) {
     const dep = rec;
@@ -4536,7 +4722,7 @@ function createRttiRegistry({hashing = null, engineEnums = null, limits} = {}) {
     if (extra) throw Error("Unknown descriptor field: " + extra);
     const existing = types.get(desc.name);
     if (existing) throw Error(existing.builtin ? "Built-in type: " + desc.name : "Type already registered by " + existing.owner + ": " + desc.name);
-    if (engineEnum(desc.name)) throw Error("Engine type name: " + desc.name);
+    if (engineEnum(desc.name) || engineClass(desc.name)) throw Error("Engine type name: " + desc.name);
     if (localTypes().length >= lim.types) throw Error("Type registry limit reached");
     // Only an id this same plugin reserved through GetNextId (and has not used yet) is accepted.
     if (asyncId !== undefined && (!Number.isSafeInteger(asyncId) || reservedIds.get(asyncId) !== ctx || byAsync.has(asyncId))) throw Error("Invalid async id");
@@ -4770,16 +4956,16 @@ function createRttiRegistry({hashing = null, engineEnums = null, limits} = {}) {
     const opts = (a, b) => typeof a === "function" || a === undefined || a === null ? {filter: a ?? null, scriptedOnly: !!b} : (record(a, "options"), {filter: a.filter ?? null, scriptedOnly: !!a.scriptedOnly, includeEngine: !!a.includeEngine});
     const asClass = x => { const r = typeof x === "string" ? types.get(x) : recOf.get(x); return r && r.kind === "class" && !r.dead ? r : null; };
     const getEnum = n => { const r = lookupType(n); return r && r.kind === "enum" ? r.pub : null; };
-    const getClass = n => { const r = typeof n === "string" ? types.get(n) : null; return r && r.kind === "class" ? classView(r, ctx) : null; };
+    const getClass = n => { const r = typeof n === "string" ? types.get(n) : null; return r && r.kind === "class" ? classView(r, ctx) : engineClass(n, ERTTIType.Class); };
     return {
       ERTTIType,
-      GetType: n => { const r = lookupType(n); return r ? pub(r, ctx) : null; },
+      GetType: n => { const r = lookupType(n); return r ? pub(r, ctx) : engineClass(n); },
       GetTypeByAsyncId: id => { const r = byAsync.get(id); return r ? pub(r, ctx) : null; },
       GetClass: getClass,
-      GetClassByScriptName: n => typeof n === "string" ? getClass(toNative(n)) : null,
+      GetClassByScriptName: n => typeof n === "string" ? getClass(toNative(n)) ?? engineClassByAlias(n, ERTTIType.Class) : null,
       GetEnum: getEnum,
       GetEnumByScriptName: n => typeof n === "string" ? getEnum(toNative(n)) : null,
-      GetBitfield: n => { const r = typeof n === "string" ? types.get(n) : null; return r && r.kind === "bitfield" ? r.pub : null; },
+      GetBitfield: n => { const r = typeof n === "string" ? types.get(n) : null; return r && r.kind === "bitfield" ? r.pub : engineClass(n, ERTTIType.BitField); },
       GetFunction: n => { const f = typeof n === "string" ? functions.get(n) : null; return f ? fnView(f, ctx) : null; },
       GetFunctionByHash: h => {
         if (!hashFn) throw Error("CName hashing unavailable");
@@ -5614,11 +5800,14 @@ function createFaultJournal({side, sink, fs = null, path = null, paths = null, n
 // Image::IsCyberpunk gate are not ported: server-entry.js/client-entry.js start the systems in a fixed order and the
 // resource manifest (server_script/client_script) already decides which side runs which bundle.
 // Log wording mirrors upstream spdlog messages where an upstream equivalent exists.
-function createPluginLoader({side, values, log=console, report=null, config=null, capabilities={}, runtimeCheck=null,
+function createPluginLoader({side, values, log=console, report=null, config=null, capabilities={}, capabilityStage=null, runtimeCheck=null,
   validPluginId, parseVersion, compareSem, mpVersion=null, isStopped=null}) {
   if(!["client","server"].includes(side))throw Error("Invalid loader side");
   if(typeof validPluginId!=="function"||typeof parseVersion!=="function"||typeof compareSem!=="function")throw Error("Loader validators missing");
   if(runtimeCheck!==null&&typeof runtimeCheck!=="function")throw Error("Invalid runtimeCheck");
+  // capabilityStage(name) -> the stage at which the host binds what the capability needs, when that stage was not
+  // dispatched yet; null when the capability is decided now. Without it every missing capability is refused at once.
+  if(capabilityStage!==null&&typeof capabilityStage!=="function")throw Error("Invalid capabilityStage");
   const own=(o,k)=>Object.prototype.hasOwnProperty.call(o,k);
   const PRE=["","alpha","beta","rc"];
   const msg=e=>{let m;try{m=e&&typeof e==="object"&&typeof e.message==="string"?e.message:String(e);}catch(_){m="unknown error";}return m.slice(0,300);};
@@ -5753,13 +5942,21 @@ function createPluginLoader({side, values, log=console, report=null, config=null
     }
     if(compareSem(sdk,sdkMinimum)<0)bad("Sdk",name+" (version: "+version+") uses RED4ext.SDK v"+sdk+" which is not supported. Recompile the plugin with RED4ext.SDK >= "+sdkMinimum);
     if(raw.side!==undefined&&raw.side!==side)bad("Side","plugin side mismatch: "+raw.side);
-    const missing=required.find(k=>!own(capabilities,k)||capabilities[k]!==true);
-    if(missing!==undefined)bad("Capabilities","required capability unavailable: "+missing);
+    // A capability that is false now is refused, unless the host binds it at a stage that was not dispatched yet
+    // (capabilityStage: TweakDB at onTweak, game classes at onInit). Then the plugin loads with the requirement pending
+    // and deferCapabilityCheck() decides it at that stage.
+    const capabilitiesPending=[];
+    for(const k of required){
+      if(own(capabilities,k)&&capabilities[k]===true)continue;
+      const stage=own(capabilities,k)&&capabilityStage?capabilityStage(k):null;
+      if(typeof stage!=="string"||!stage.length)bad("Capabilities","required capability unavailable: "+k);
+      capabilitiesPending.push(Object.freeze({name:k,stage}));
+    }
     if(raw.minRuntimeVersion!==undefined){
       if(typeof mpVersion!=="string")bad("Runtime","MP runtime version unknown; minRuntimeVersion cannot be checked");
       if(compareSem(mpVersion,raw.minRuntimeVersion,true)<0)bad("Runtime","incompatible MP runtime: requires >= "+raw.minRuntimeVersion);
     }
-    return {info:out,requirements,runtimePending};
+    return {info:out,requirements,runtimePending,capabilitiesPending};
   }
 
   function register(modules){
@@ -5810,7 +6007,7 @@ function createPluginLoader({side, values, log=console, report=null, config=null
       if(registered.has(res.info.id))return reject(i,res.info.id,"duplicate plugin","Query","incompatible",res.info.name);
       if(assumedApi)warn("'"+res.info.id+"' does not export Supports; assuming RED4EXT_API_VERSION_1 (MP compatibility)");
       const entry={plugin:m,info:res.info,requirements:res.requirements,cleanups:[],state:"registered",sdk:null,index:i,
-        runtimePending:res.runtimePending,apiVersion,assumedApi};
+        runtimePending:res.runtimePending,capabilitiesPending:res.capabilitiesPending,apiVersion,assumedApi};
       registered.set(entry.info.id,entry);accepted.push(entry);
     });
     return {accepted,rejected:out};
@@ -5903,6 +6100,20 @@ function createPluginLoader({side, values, log=console, report=null, config=null
         if(typeof onFailed==="function"){try{onFailed(entry,Error(reason));}catch(e){fault(entry,"onFailed",e);}}
         continue;
       }
+      // A pending capability whose stage was dispatched between register() and this load would never be re-checked by
+      // deferCapabilityCheck(): it is decided now instead (capabilityStage answers null once the stage has passed).
+      if(entry.capabilitiesPending.length&&capabilityStage){
+        const decided=entry.capabilitiesPending.filter(c=>capabilityStage(c.name)===null);
+        entry.capabilitiesPending=entry.capabilitiesPending.filter(c=>!decided.includes(c));
+        const lacking=decided.find(c=>!own(capabilities,c.name)||capabilities[c.name]!==true);
+        if(lacking!==undefined){
+          const reason="required capability unavailable: "+lacking.name+" (checked at load, after "+lacking.stage+")";
+          entry.state="skipped";pushIncompatible(entry.info.id,entry.info.name,reason,"Capabilities");warn(entry.info.id+" skipped: "+reason);
+          failed.push(entry);
+          if(typeof onFailed==="function"){try{onFailed(entry,Error(reason));}catch(e){fault(entry,"onFailed",e);}}
+          continue;
+        }
+      }
       let error=null;
       try{entry.sdk=makeSdk(entry);}catch(e){error=e;}
       if(!error){
@@ -5959,26 +6170,49 @@ function createPluginLoader({side, values, log=console, report=null, config=null
       if(verdict.compatible===null){pending.push(entry.info.id);continue;}
       entry.runtimePending=false;
       if(verdict.compatible===true)continue;
-      const victims=new Set([entry.info.id]);
-      for(let grew=true;grew;){grew=false;for(const a of active)if(!victims.has(a.info.id)&&a.info.dependencies.some(d=>victims.has(d))){victims.add(a.info.id);grew=true;}}
       const reason=entry.info.name+" (version: "+entry.info.version+") is incompatible with the current patch. The requested runtime of the plugin is "+fileStr(entry.info.runtime)+(verdict.reason?" ("+verdict.reason+")":"");
-      for(const a of active.slice().reverse()){
-        if(!victims.has(a.info.id))continue;
-        const r=a===entry?reason:"dependency unloaded: "+entry.info.id+" (incompatible runtime)";
-        warn(a.info.id+": "+r);unloadEntry(a,"incompatible");pushIncompatible(a.info.id,a.info.name,r,"Runtime");unloaded.push(a.info.id);
-      }
+      unloadLate(entry,reason,"incompatible runtime","Runtime",unloaded);
+    }
+    return {unloaded,pending};
+  }
+  // Late unload of a plugin that turned out incompatible after it was loaded, together with the active plugins that
+  // depend on it (dependents first).
+  function unloadLate(entry,reason,why,phase,unloaded){
+    const victims=new Set([entry.info.id]);
+    for(let grew=true;grew;){grew=false;for(const a of active)if(!victims.has(a.info.id)&&a.info.dependencies.some(d=>victims.has(d))){victims.add(a.info.id);grew=true;}}
+    for(const a of active.slice().reverse()){
+      if(!victims.has(a.info.id))continue;
+      const r=a===entry?reason:"dependency unloaded: "+entry.info.id+" ("+why+")";
+      warn(a.info.id+": "+r);unloadEntry(a,"incompatible");pushIncompatible(a.info.id,a.info.name,r,phase);unloaded.push(a.info.id);
+    }
+  }
+
+  // CyberMP binds mp.game.TweakDB at onTweak and the game classes and globals at onInit, after the plugins were loaded.
+  // A required capability that depends on them was left pending by validate(); it is decided here once its stage was
+  // dispatched. `reached` lists the stages dispatched so far. A plugin whose capability is still false is unloaded late.
+  function deferCapabilityCheck(reached){
+    if(!Array.isArray(reached)||reached.some(s=>typeof s!=="string"))throw Error("Invalid stage list");
+    const unloaded=[],pending=[];
+    for(const entry of active.slice()){
+      if(!entry.capabilitiesPending.length||!active.includes(entry))continue;
+      const due=entry.capabilitiesPending.filter(c=>reached.includes(c.stage));
+      entry.capabilitiesPending=entry.capabilitiesPending.filter(c=>!reached.includes(c.stage));
+      const missing=due.find(c=>!own(capabilities,c.name)||capabilities[c.name]!==true);
+      if(missing===undefined){if(entry.capabilitiesPending.length)pending.push(entry.info.id);continue;}
+      entry.capabilitiesPending=[];
+      unloadLate(entry,"required capability unavailable: "+missing.name+" (checked at "+missing.stage+")","missing capability","Capabilities",unloaded);
     }
     return {unloaded,pending};
   }
 
   const copyInfo=e=>Object.freeze({...e.info});
   const loader={
-    register,order,loadAll,unloadAll,getPlugin,requireHandle,deferRuntimeCheck,
+    register,order,loadAll,unloadAll,getPlugin,requireHandle,deferRuntimeCheck,deferCapabilityCheck,
     getActivePlugins:()=>active.map(copyInfo),
     getIncompatiblePlugins:()=>incompatible.map(r=>({...r})),
     getRejected:()=>rejected.map(r=>({...r})),
     snapshot:()=>({side,enabled,ignored:[...ignored],sdk:{current:sdkCurrent,minimum:sdkMinimum},api:{min:apiMin,max:apiMax},
-      plugins:[...registered.values()].map(e=>({id:e.info.id,version:e.info.version,state:e.state,runtimePending:e.runtimePending})),
+      plugins:[...registered.values()].map(e=>({id:e.info.id,version:e.info.version,state:e.state,runtimePending:e.runtimePending,capabilitiesPending:e.capabilitiesPending.map(c=>c.name)})),
       active:active.map(e=>e.info.id),incompatible:incompatible.map(r=>({...r})),rejected:rejected.map(r=>({...r}))}),
     makeSdkTable:createPluginLoader.makeSdkTable
   };
@@ -6410,10 +6644,604 @@ function createScriptRegistry({assets = [], report, logWarn = null}) {
   });
 }
 
+// Value ports of RED4ext.SDK engine layouts (NativeTypes.hpp / NativeTypes-inl.hpp) and the static half of
+// TweakDB flat values (TweakDB-inl.hpp). Pure JS over plain objects and ArrayBuffers: nothing here is visible to
+// the engine. The only host calls are the vanilla localization globals in forPlugin(...).Localization (client only).
+function createEngineLayouts({hashing = null, side = null, mp = null, requireStage = null} = {}) {
+  if (side !== null && side !== "client" && side !== "server") throw Error("Invalid engine layouts side");
+  const client = side === "client";
+  if (client && typeof requireStage !== "function") throw Error("Invalid engine layouts wiring");
+  const freeze = Object.freeze, own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+  const isObj = v => !!v && typeof v === "object" && !Array.isArray(v);
+  const isAB = v => Object.prototype.toString.call(v) === "[object ArrayBuffer]"; // realm-independent ArrayBuffer check
+  const U32 = 4294967295, F = Math.fround;
+  const DOC = freeze({
+    natives: "https://docs.cyber.mp/reference/client/working-with-game-natives/",
+    mpgame: "https://docs.cyber.mp/reference/client/api/global/mpgame/"
+  });
+  // ---- 64-bit decimals (canonical strings, no BigInt needed for validation) ----
+  const cmp = (a, b) => a.length !== b.length ? Math.sign(a.length - b.length) : a === b ? 0 : a < b ? -1 : 1;
+  function u64(v, name) {
+    if (typeof v === "bigint") v = v.toString();
+    if (typeof v === "number") { if (!Number.isSafeInteger(v) || v < 0) throw Error("Invalid " + name); return String(v); }
+    if (typeof v !== "string" || !/^(0|[1-9][0-9]*)$/.test(v) || cmp(v, "18446744073709551615") > 0) throw Error("Invalid " + name);
+    return v;
+  }
+  function i64(v, name) {
+    if (typeof v === "bigint") v = v.toString();
+    if (typeof v === "number") { if (!Number.isSafeInteger(v)) throw Error("Invalid " + name); return String(v); }
+    if (typeof v !== "string" || !/^(0|-?[1-9][0-9]*)$/.test(v)) throw Error("Invalid " + name);
+    const neg = v[0] === "-";
+    if (cmp(neg ? v.slice(1) : v, neg ? "9223372036854775808" : "9223372036854775807") > 0) throw Error("Invalid " + name);
+    return v;
+  }
+  const str = (v, name, max = 65536) => { if (typeof v !== "string" || v.length > max) throw Error("Invalid " + name); return v; };
+
+  // ---- gamedataLocKeyWrapper (NativeTypes.hpp:320-327, NativeTypes-inl.hpp:101-114) ----
+  // ctor() -> 0; ctor(uint64_t) -> primary key; ctor(const char*) -> FNV1a64(secondary key). JS strings are UTF-8
+  // encoded by RED4extMPHashing.FNV1a64 first. A number/bigint is a primary key, a string a secondary key.
+  const fnv64 = s => {
+    if (typeof hashing?.FNV1a64 !== "function") throw Error("Hashing unavailable: FNV1a64");
+    return u64(hashing.FNV1a64(str(s, "LocKey secondary key")), "FNV1a64 result");
+  };
+  const lockey = primaryKey => freeze({primaryKey});
+  const readLocKey = v => { if (!isObj(v)) throw Error("Expected gamedataLocKeyWrapper"); return u64(v.primaryKey, "gamedataLocKeyWrapper.primaryKey"); };
+  const LocKey = freeze({
+    Create: arg => arg === undefined ? lockey("0") : typeof arg === "string" ? lockey(fnv64(arg)) : lockey(u64(arg, "LocKey primary key")),
+    FromPrimaryKey: key => lockey(u64(key, "LocKey primary key")),
+    FromSecondaryKey: key => lockey(fnv64(key)),
+    Equals: (a, b) => readLocKey(a) === readLocKey(b)
+  });
+
+  // ---- Opaque int64 layouts: LocalizationString (unk00 + CString unk08), MessageResourcePath, RuntimeEntityRef ----
+  // NativeTypes.hpp:329-346. Field meaning is unknown upstream too; only construction and equality are ported.
+  const opaque = (name, keys, kinds) => freeze({
+    Fields: freeze(keys.slice()),
+    Create: (...vals) => { const o = {}; keys.forEach((k, i) => o[k] = kinds[i] === "s" ? str(vals[i] ?? "", name + "." + k) : i64(vals[i] ?? 0, name + "." + k)); return freeze(o); },
+    Equals: (a, b) => {
+      if (!isObj(a) || !isObj(b)) throw Error("Expected " + name);
+      return keys.every((k, i) => kinds[i] === "s" ? str(a[k], name + "." + k) === str(b[k], name + "." + k) : i64(a[k], name + "." + k) === i64(b[k], name + "." + k));
+    }
+  });
+  const LocalizationString = opaque("LocalizationString", ["unk00", "unk08"], ["i", "s"]);
+  const MessageResourcePath = opaque("MessageResourcePath", ["unk00"], ["i"]);
+  const RuntimeEntityRef = opaque("RuntimeEntityRef", ["unk00"], ["i"]);
+
+  // ---- CurvePoint / CurveBuffer / CurveData (NativeTypes.hpp:352-406, NativeTypes-inl.hpp:291-424) ----
+  // Value types used by CurveData<T> in the generated headers. Alignment is alignof(T) of the SDK C++ type:
+  // hand-written Vector2/3/4 have no __declspec(align), generated HDRColor is align(0x10). Little-endian (x64).
+  const flt = (v, name) => { if (typeof v !== "number" || !Number.isFinite(v) || !Number.isFinite(F(v))) throw Error("Invalid " + name); return F(v); };
+  const vec = (keys, align) => ({size: keys.length * 4, align,
+    def: () => Object.fromEntries(keys.map(k => [k, 0])),
+    check: (v, n) => { if (!isObj(v)) throw Error("Invalid " + n); return Object.fromEntries(keys.map(k => [k, flt(v[k], n + "." + k)])); },
+    read: (dv, o) => Object.fromEntries(keys.map((k, i) => [k, dv.getFloat32(o + i * 4, true)])),
+    write: (dv, o, v) => keys.forEach((k, i) => dv.setFloat32(o + i * 4, v[k], true))});
+  const CURVE_TYPES = freeze({
+    Float: freeze({size: 4, align: 4, def: () => 0, check: (v, n) => flt(v, n), read: (dv, o) => dv.getFloat32(o, true), write: (dv, o, v) => dv.setFloat32(o, v, true)}),
+    Vector2: freeze(vec(["X", "Y"], 4)), Vector3: freeze(vec(["X", "Y", "Z"], 4)), Vector4: freeze(vec(["X", "Y", "Z", "W"], 4)),
+    HDRColor: freeze(vec(["Red", "Green", "Blue", "Alpha"], 16))
+  });
+  const HEADER = 0x10; // sizeof(CurveBuffer<T>): size, alignment, pointsOffset, valuesOffset (uint32 each)
+  // Port limit (upstream has none): one Resize allocates at most 0x10 + 2^20 * (4 + 16) bytes (~20 MiB, HDRColor).
+  const MAX_POINTS = 0x100000;
+  const alignUp = (n, a) => Math.ceil(n / a) * a;
+  const curveType = t => { if (typeof t !== "string" || !own(CURVE_TYPES, t)) throw Error("Unsupported curve value type: " + String(t)); return CURVE_TYPES[t]; };
+  const int8 = (v, name) => { if (!Number.isInteger(v) || v < -128 || v > 127) throw Error("Invalid " + name); return v; };
+  // Validates a CurveBuffer header and its arrays against the buffer bounds. Returns the header fields.
+  function readHeader(ab, t) {
+    if (!isAB(ab) || ab.byteLength < HEADER) throw Error("Invalid CurveBuffer");
+    const dv = new DataView(ab), size = dv.getUint32(0, true), alignment = dv.getUint32(4, true);
+    const pointsOffset = dv.getUint32(8, true), valuesOffset = dv.getUint32(12, true);
+    if (size < 1 || pointsOffset < HEADER || pointsOffset % 4 || valuesOffset % t.align || alignment !== t.align ||
+      pointsOffset + size * 4 > ab.byteLength || valuesOffset < pointsOffset + size * 4 || valuesOffset + size * t.size > ab.byteLength) throw Error("Invalid CurveBuffer");
+    return {size, alignment, pointsOffset, valuesOffset};
+  }
+  function bufferView(state) {
+    const ab = state.buffer, t = state.t, h = readHeader(ab, t), dv = new DataView(ab);
+    return freeze({...h, buffer: ab,
+      GetPoints: () => new Float32Array(ab, h.pointsOffset, h.size), // live view, like the float* of GetPoints()
+      GetValues: () => freeze(Array.from({length: h.size}, (_, i) => freeze(t.read(dv, h.valuesOffset + i * t.size))))});
+  }
+  const CurveBuffer = freeze({
+    HeaderSize: HEADER,
+    // Wraps an existing buffer (not copied). The header must describe arrays inside the buffer.
+    Read: (ab, valueType) => bufferView({buffer: ab, t: curveType(valueType)})
+  });
+  function makeCurve(valueType, opts, initial) {
+    const t = curveType(valueType);
+    if (opts !== undefined && !isObj(opts)) throw Error("Invalid CurveData options");
+    const o = opts || {};
+    const state = {t, buffer: null, name: "None", interpolationType: 0, linkType: 0};
+    // Public fields of CurveData; writes are validated (CName text, int8 curve::EInterpolationType/ESegmentsLinkType).
+    const curve = {
+      get name() { return state.name; }, set name(v) { state.name = str(v, "CurveData.name", 512); },
+      get interpolationType() { return state.interpolationType; }, set interpolationType(v) { state.interpolationType = int8(v, "CurveData.interpolationType"); },
+      get linkType() { return state.linkType; }, set linkType(v) { state.linkType = int8(v, "CurveData.linkType"); },
+      get valueType() { return valueType; }, set valueType(_) { throw TypeError("CurveData.valueType is read-only"); },
+      GetCurve: () => state.buffer ? bufferView(state) : null,
+      GetSize: () => state.buffer ? new DataView(state.buffer).getUint32(0, true) : 0,
+      // Out of range: {point: +Infinity, value: T()} exactly like GetPoint.
+      GetPoint: i => {
+        if (!Number.isInteger(i) || i < 0 || i >= curve.GetSize()) return freeze({point: Infinity, value: freeze(t.def())});
+        const dv = new DataView(state.buffer), h = readHeader(state.buffer, t);
+        return freeze({point: dv.getFloat32(h.pointsOffset + i * 4, true), value: freeze(t.read(dv, h.valuesOffset + i * t.size))});
+      },
+      // Upstream returns void and ignores an out-of-range index; the port reports it as false instead of hiding it.
+      SetPoint: (i, point, value) => {
+        if (isObj(point) && value === undefined) { value = point.value; point = point.point; }
+        const p = flt(point, "CurvePoint.point"), v = t.check(value, "CurvePoint.value");
+        if (!Number.isInteger(i) || i < 0 || i >= curve.GetSize()) return false;
+        const dv = new DataView(state.buffer), h = readHeader(state.buffer, t);
+        dv.setFloat32(h.pointsOffset + i * 4, p, true);
+        t.write(dv, h.valuesOffset + i * t.size, v);
+        return true;
+      },
+      // CurveData::Resize: points stay at 0x10, values move to AlignUp(0x10 + n*4, alignof(T)), new slots are
+      // float() / T(). Sizes below 1 are ignored upstream; the port returns false for them.
+      Resize: n => {
+        if (!Number.isInteger(n) || n > MAX_POINTS) throw Error("Invalid curve size (at most " + MAX_POINTS + " points)");
+        if (n < 1) return false;
+        const valuesOffset = alignUp(HEADER + n * 4, t.align), bytes = valuesOffset + n * t.size;
+        const next = new ArrayBuffer(bytes), nd = new DataView(next);
+        nd.setUint32(0, n, true); nd.setUint32(4, t.align, true); nd.setUint32(8, HEADER, true); nd.setUint32(12, valuesOffset, true);
+        if (state.buffer) {
+          const old = readHeader(state.buffer, t), od = new DataView(state.buffer), keep = Math.min(old.size, n);
+          for (let i = 0; i < keep; i++) {
+            nd.setFloat32(HEADER + i * 4, od.getFloat32(old.pointsOffset + i * 4, true), true);
+            t.write(nd, valuesOffset + i * t.size, t.read(od, old.valuesOffset + i * t.size));
+          }
+        }
+        state.buffer = next; // ArrayBuffer is zero-filled: float() and T() are 0 for every supported T
+        return true;
+      }
+    };
+    if (o.name !== undefined) curve.name = o.name;
+    if (o.interpolationType !== undefined) curve.interpolationType = o.interpolationType;
+    if (o.linkType !== undefined) curve.linkType = o.linkType;
+    if (initial) { readHeader(initial, t); state.buffer = initial.slice(0); } // validated, then copied; offsets come from the header
+    return Object.seal(curve);
+  }
+  const CurveData = freeze({
+    ValueTypes: freeze(Object.keys(CURVE_TYPES)),
+    MaxPoints: MAX_POINTS,
+    Create: (valueType, opts) => makeCurve(valueType, opts, null),
+    // Copies a serialized CurveBuffer (header + arrays) after validating it.
+    FromBuffer: (valueType, ab, opts) => makeCurve(valueType, opts, ab)
+  });
+  const CurvePoint = freeze({Create: (valueType, point = 0, value) => { const t = curveType(valueType); return freeze({point: flt(point, "CurvePoint.point"), value: freeze(value === undefined ? t.def() : t.check(value, "CurvePoint.value"))}); }});
+
+  // ---- ScriptRef<T> (NativeTypes.hpp:408-415): shape only; ref is a JS reference, never a pointer ----
+  const ScriptRef = freeze({
+    Fields: freeze(["innerType", "ref", "hash"]),
+    Create: (innerType, ref = null, hash = 0) => freeze({innerType: str(innerType, "ScriptRef.innerType", 512), ref, hash: u64(hash, "ScriptRef.hash")}),
+    Equals: (a, b) => {
+      if (!isObj(a) || !isObj(b)) throw Error("Expected ScriptRef");
+      return str(a.innerType, "ScriptRef.innerType", 512) === str(b.innerType, "ScriptRef.innerType", 512) && a.ref === b.ref && u64(a.hash, "ScriptRef.hash") === u64(b.hash, "ScriptRef.hash");
+    }
+  });
+
+  // ---- BlobSpan / BlobView (NativeTypes.hpp:426-438): non-owning {data, size} over JS bytes ----
+  const bytesOf = (d, name) => {
+    if (d === null) return null;
+    if (isAB(d)) return new Uint8Array(d);
+    if (ArrayBuffer.isView(d)) return new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
+    throw Error("Invalid " + name + ".data");
+  };
+  const blob = name => freeze({
+    Fields: freeze(["data", "size"]),
+    Create: (data = null, size) => {
+      const view = bytesOf(data, name), max = view ? view.byteLength : 0;
+      const n = size === undefined ? max : size;
+      if (!Number.isInteger(n) || n < 0 || n > U32 || n > max) throw Error("Invalid " + name + ".size");
+      return freeze({data: view, size: n});
+    },
+    Bytes: b => { if (!isObj(b) || !Number.isInteger(b.size)) throw Error("Expected " + name); const v = bytesOf(b.data, name); if (!v ? b.size !== 0 : b.size < 0 || b.size > v.byteLength) throw Error("Invalid " + name + ".size"); return v ? v.subarray(0, b.size) : new Uint8Array(0); }
+  });
+  const BlobSpan = blob("BlobSpan"), BlobView = blob("BlobView");
+
+  // ---- TweakDB flat values ----
+  // GetDefaultFlatValue: the engine keeps a per-type default FlatValue (TweakDB::defaultValues). Without process memory
+  // the port answers from a static table of the 13 types AllocateFlatValue accepts (TweakDB-inl.hpp, RED4EXT_TDB_FLAT_CASE)
+  // plus their array: forms, filled with the SDK default-constructor values: Quaternion() = {0,0,0,1}
+  // (Scripting/Natives/Quaternion.hpp), Vector2/3() = 0, TweakDBID()/CName()/gamedataLocKeyWrapper()/ResourcePath() = 0.
+  // Color and EulerAngles have no constructor; they are value-initialized (zeros). Unknown types give null like nullptr.
+  // 64-bit ids use the local rttiSystem spelling (canonical unsigned decimal strings).
+  const FLAT_DEFAULTS = freeze({
+    TweakDBID: () => "0", Quaternion: () => ({i: 0, j: 0, k: 0, r: 1}), EulerAngles: () => ({Roll: 0, Pitch: 0, Yaw: 0}),
+    Vector3: () => ({X: 0, Y: 0, Z: 0}), Vector2: () => ({X: 0, Y: 0}), Color: () => ({Red: 0, Green: 0, Blue: 0, Alpha: 0}),
+    gamedataLocKeyWrapper: () => ({primaryKey: "0"}), "raRef:CResource": () => ({path: "0"}), CName: () => "0",
+    Bool: () => false, String: () => "", Float: () => 0, Int32: () => 0
+  });
+  const FLAT_TYPES = freeze(Object.keys(FLAT_DEFAULTS).flatMap(t => [t, "array:" + t]));
+  const FlatValues = freeze({
+    Types: FLAT_TYPES,
+    // Fresh copy on every call; the table itself cannot be changed through the result.
+    GetDefaultFlatValue: typeName => {
+      if (typeof typeName !== "string") throw TypeError("Flat type name must be a string");
+      if (own(FLAT_DEFAULTS, typeName)) return {type: typeName, value: FLAT_DEFAULTS[typeName]()};
+      if (typeName.startsWith("array:") && own(FLAT_DEFAULTS, typeName.slice(6))) return {type: typeName, value: []};
+      return null;
+    },
+    CreateFlatValue: () => { throw Error("TweakDB.CreateFlatValue unavailable: needs the live TweakDB flat buffer (process memory)"); }
+  });
+
+  // ---- Localization (vanilla script globals, reached through documented generic native access) ----
+  // mp.game.<Global>(...): https://docs.cyber.mp/reference/client/api/global/mpgame/ and
+  // https://docs.cyber.mp/reference/client/working-with-game-natives/. Signatures from the vanilla natives as typed in
+  // @cybermp/client-types@2.7.1 out/game.d.ts (MpGlobals): GetLocalizedText(textKey: script_ref<String>) -> String,
+  // GetLocalizedTextByKey(hashKey: CName) -> String, GetLocalizedTextGanderDepened(textKey, variantIsFemale: Bool),
+  // GetLocalizedTextGanderDepenedByKey(hashKey: CName, variantIsFemale: Bool) (game spelling "Gander").
+  const game = client ? mp?.game : null;
+  const hasFn = n => !!game && typeof game[n] === "function";
+  const LOC = ["GetLocalizedText", "GetLocalizedTextByKey", "GetLocalizedTextGanderDepened", "GetLocalizedTextGanderDepenedByKey"];
+  const capabilities = freeze({
+    bigint: hashing?.capabilities?.bigint === true,
+    secondaryLocKeys: typeof hashing?.FNV1a64 === "function",
+    localizedText: LOC.every(hasFn)
+  });
+  function hostCall(name, args) {
+    if (!hasFn(name)) { const e = Error("CyberMP API unavailable: " + name); e.docUrl = DOC.mpgame; throw e; }
+    const r = game[name](...args); // https://docs.cyber.mp/reference/client/api/global/mpgame/
+    if (r && typeof r.then === "function") { Promise.resolve(r).catch(() => {}); throw Error("Async native result not supported"); }
+    if (typeof r !== "string") throw Error("Unexpected result from " + name);
+    return r;
+  }
+  const keyText = v => { if (typeof v !== "string" || !v.length || v.length > 512) throw Error("Expected localization key string"); return v; };
+  const cnameText = v => { if (typeof v !== "string" || !v.length || v.length > 512) throw Error("Expected CName string"); return v; };
+  const female = v => { if (typeof v !== "boolean") throw Error("Expected boolean variantIsFemale"); return v; };
+
+  const values = freeze({LocKey, gamedataLocKeyWrapper: LocKey, LocalizationString, MessageResourcePath, RuntimeEntityRef,
+    CurvePoint, CurveBuffer, CurveData, ScriptRef, BlobSpan, BlobView});
+
+  function forPlugin(entry, requireActive) {
+    if (!entry || !Array.isArray(entry.cleanups) || typeof requireActive !== "function") throw Error("Invalid plugin entry");
+    const live = () => {
+      requireActive();
+      if (!client) throw Error("Game natives are client-only");
+      requireStage(["onGameLoaded"]); // NativeDB globals, same gate as ExecuteGlobalFunction (docs/GAME-NATIVES.md)
+    };
+    const Localization = freeze({
+      GetLocalizedText: key => { live(); return hostCall("GetLocalizedText", [keyText(key)]); },
+      GetLocalizedTextByKey: key => { live(); return hostCall("GetLocalizedTextByKey", [cnameText(key)]); },
+      GetLocalizedTextGenderDependent: (key, isFemale) => { live(); return hostCall("GetLocalizedTextGanderDepened", [keyText(key), female(isFemale)]); },
+      GetLocalizedTextGenderDependentByKey: (key, isFemale) => { live(); return hostCall("GetLocalizedTextGanderDepenedByKey", [cnameText(key), female(isFemale)]); }
+    });
+    // Pure parts need no stage, only an active plugin when they create values.
+    const gate = obj => freeze(Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, typeof v === "function" ? (...a) => { requireActive(); return v(...a); } : v])));
+    return freeze({capabilities, ...Object.fromEntries(Object.entries(values).map(([k, v]) => [k, gate(v)])),
+      FlatValues: gate(FlatValues), Localization});
+  }
+
+  return freeze({capabilities, ...values, FlatValues, forPlugin, docs: DOC});
+}
+
+// sdk.scripting.ScriptReport: port of RED4ext.SDK include/RED4ext/Scripting/ScriptReport.hpp and
+// ScriptReport-inl.hpp (MIT). Pure JS, no host calls. The engine never fills these reports on CyberMP:
+// they are fed at build time from tools/script-report.cjs output (FromAnalysis below).
+// sdk.rtti.CreateScripted: blocked; the runtime entry points throw (tools/gen-scripted-types.cjs is only an
+// authoring tool and is not counted as coverage).
+const RED4extMPScriptModel = (() => {
+  const FORMAT_BUFFER = 4096; // ScriptReport::Format: char buffer[4096]; vsnprintf keeps 4095 bytes + NUL
+  const MAX_FLOAT_PRECISION = 100; // Number#toFixed/#toExponential limit; larger precisions throw
+  const SEVERITIES = ["CONFLICT", "ERROR", "WARN"];
+  const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+
+  // ---- UTF-8 byte accounting (CString and vsnprintf count bytes, not UTF-16 units) ----
+  const cpBytes = cp => (cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4);
+  function utf8Length(s) { let n = 0; for (const ch of s) n += cpBytes(ch.codePointAt(0)); return n; }
+  // Keeps whole code points only: a JS string cannot hold the split multi-byte sequence C would keep.
+  function utf8Truncate(s, max) {
+    let n = 0, out = "";
+    for (const ch of s) { const b = cpBytes(ch.codePointAt(0)); if (n + b > max) break; n += b; out += ch; }
+    return out;
+  }
+  const cutNul = s => { const i = s.indexOf("\0"); return i < 0 ? s : s.slice(0, i); };
+
+  // ---- decimal helpers for C rounding (UCRT: exact ties round half to even) ----
+  function incDigits(d) { // increments a string of decimal digits, may grow by one digit
+    const a = d.split("");
+    for (let i = a.length - 1; i >= 0; i--) { if (a[i] !== "9") { a[i] = String(+a[i] + 1); return a.join(""); } a[i] = "0"; }
+    return "1" + a.join("");
+  }
+  // digits: all significant digits of an exact rendering, keep: how many to keep. Returns null when the
+  // dropped part is not an exact tie (the engine rounding of toFixed/toExponential is then already right).
+  function tieEven(digits, keep) {
+    const rest = digits.slice(keep);
+    if (!/^50*$/.test(rest)) return null;
+    const kept = digits.slice(0, keep);
+    return kept.length && +kept[kept.length - 1] % 2 === 1 ? incDigits(kept) : kept;
+  }
+  // Exact decimal expansion [intDigits, fracDigits] of a finite double >= 0 (a double with F fractional bits has
+  // exactly F fractional decimal digits). Built with BigInt (mantissa * 5^F); without BigInt only when F <= 100, where
+  // toFixed(100) is exact. null: no exact digits, so no tie correction (a tie needs the exact digits to end there).
+  function exactDecimal(abs) {
+    const dv = new DataView(new ArrayBuffer(8)); dv.setFloat64(0, abs);
+    const hi = dv.getUint32(0), lo = dv.getUint32(4), bexp = (hi >>> 20) & 0x7ff;
+    const mantHi = (hi & 0xfffff) + (bexp ? 0x100000 : 0);
+    if (!mantHi && !lo) return ["0", ""];
+    const tz = lo ? 31 - Math.clz32(lo & -lo) : 32 + 31 - Math.clz32(mantHi & -mantHi);
+    const fracBits = Math.max(0, 1075 - (bexp || 1) - tz);
+    if (typeof BigInt === "function") {
+      const m = (BigInt(mantHi) << 32n) | BigInt(lo), shift = (bexp || 1) - 1075;
+      if (shift >= 0) return [(m << BigInt(shift)).toString(), ""];
+      const k = -shift, d = (m * 5n ** BigInt(k)).toString().padStart(k + 1, "0");
+      return [d.slice(0, d.length - k), d.slice(d.length - k)];
+    }
+    if (fracBits > MAX_FLOAT_PRECISION || abs >= 1e21) return null;
+    const t = abs.toFixed(MAX_FLOAT_PRECISION), dot = t.indexOf(".");
+    return [t.slice(0, dot), t.slice(dot + 1)];
+  }
+  function fixed(abs, p) {
+    if (abs >= 1e21) { // toFixed switches to exponent form; such doubles are integers
+      if (typeof BigInt !== "function") throw Error("Format: BigInt unavailable for large %f values");
+      return BigInt(abs).toString() + (p ? "." + "0".repeat(p) : "");
+    }
+    const r = abs.toFixed(p);
+    if (p >= MAX_FLOAT_PRECISION) return r;
+    const exact = exactDecimal(abs);
+    if (exact === null) return r;
+    const [intPart, frac] = exact;
+    const even = tieEven(intPart + frac, intPart.length + p);
+    if (even === null) return r;
+    const pad = even.padStart(intPart.length + p, "0");
+    const ip = pad.slice(0, pad.length - p) || "0";
+    return p ? ip + "." + pad.slice(pad.length - p) : ip;
+  }
+  function expo(abs, p) { // returns [mantissaDigits (1 + p), exponent]
+    const parse = s => { const m = /^(\d)(?:\.(\d+))?e([+-]\d+)$/.exec(s); return [m[1] + (m[2] || ""), +m[3]]; };
+    let [digits, e] = parse(abs.toExponential(p));
+    const exact = abs !== 0 && p < MAX_FLOAT_PRECISION ? exactDecimal(abs) : null;
+    if (exact !== null) {
+      const all = (exact[0] + exact[1]).replace(/^0+/, "");
+      const lead = exact[0] !== "0" ? 0 : exact[1].length - exact[1].replace(/^0+/, "").length + 1;
+      const e2 = exact[0] !== "0" ? exact[0].length - 1 : -lead;
+      const even = tieEven(all, p + 1);
+      if (even !== null) { digits = even; e = e2; if (digits.length > p + 1) { digits = digits.slice(0, p + 1); e++; } }
+    }
+    return [digits, e];
+  }
+  const expText = (digits, e, p, alt, upper) => {
+    const m = digits[0] + (p || alt ? "." : "") + digits.slice(1);
+    const x = (e < 0 ? "-" : "+") + String(Math.abs(e)).padStart(2, "0");
+    return m + (upper ? "E" : "e") + x;
+  };
+  const stripZeros = s => (s.includes(".") ? s.replace(/0+$/, "").replace(/\.$/, "") : s);
+
+  // ---- integer argument checks: JS values carry no C type, so out-of-range values fail closed ----
+  const LIMITS = {hh: 8, h: 16, "": 32, l: 32, ll: 64, j: 64, z: 64, t: 64, I64: 64, I32: 32};
+  function intArg(v, len, unsigned, spec) {
+    const bits = LIMITS[len];
+    if (typeof v === "bigint") {
+      const lo = unsigned ? 0n : -(1n << BigInt(bits - 1)), hi = unsigned ? (1n << BigInt(bits)) - 1n : (1n << BigInt(bits - 1)) - 1n;
+      if (v < lo || v > hi) throw RangeError("Format argument out of range for %" + spec);
+      return v < 0n ? ["-", (-v).toString()] : ["", v.toString()];
+    }
+    if (typeof v === "boolean") v = v ? 1 : 0;
+    if (typeof v !== "number" || !Number.isSafeInteger(v)) throw TypeError("Format argument for %" + spec + " must be an integer");
+    const lo = unsigned ? 0 : -(2 ** (bits - 1)), hi = unsigned ? 2 ** bits - 1 : 2 ** (bits - 1) - 1;
+    if (v < lo || v > hi) throw RangeError("Format argument out of range for %" + spec);
+    return v < 0 ? ["-", String(-v)] : ["", String(v)];
+  }
+  function toBase(dec, radix) {
+    if (radix === 10) return dec;
+    if (typeof BigInt === "function") return BigInt(dec).toString(radix);
+    return Number(dec).toString(radix); // safe integers only reach here
+  }
+
+  // C printf subset used by ScriptReport::Format (vsnprintf). Supported: flags "-+ 0#", width and
+  // precision (number or *), length hh h l ll j z t L I32 I64, conversions d i u o x X c s f F e E g G %.
+  // %n, %p, %a, %A and wide conversions throw instead of guessing.
+  const SPEC = /%([-+ 0#]*)(\*|\d+)?(?:\.(\*|\d*))?(hh|h|ll|l|j|z|t|L|I64|I32)?([a-zA-Z%])?/g;
+  function Format(format, args = []) {
+    if (typeof format !== "string") throw TypeError("Format string expected");
+    if (!Array.isArray(args)) throw TypeError("Format arguments must be an array");
+    format = cutNul(format);
+    let ai = 0;
+    const next = spec => { if (ai >= args.length) throw Error("Missing format argument for %" + spec); return args[ai++]; };
+    let out = "", last = 0, m;
+    SPEC.lastIndex = 0;
+    while ((m = SPEC.exec(format))) {
+      out += format.slice(last, m.index); last = SPEC.lastIndex;
+      const [whole, flagStr, widthStr, precStr, len = "", conv] = m;
+      if (!conv) throw Error("Incomplete format specifier: " + whole);
+      if (conv === "%") { if (whole !== "%%") throw Error("Invalid format specifier: " + whole); out += "%"; continue; }
+      const spec = whole.slice(1);
+      let left = flagStr.includes("-"), zero = flagStr.includes("0");
+      const plus = flagStr.includes("+"), space = flagStr.includes(" "), alt = flagStr.includes("#");
+      let width = 0, prec = null;
+      if (widthStr === "*") {
+        const w = next(spec);
+        if (!Number.isSafeInteger(w) || Math.abs(w) > 0x7fffffff) throw TypeError("Format width must be an int");
+        if (w < 0) { left = true; width = -w; } else width = w;
+      } else if (widthStr) width = +widthStr;
+      if (precStr === "*") {
+        const pv = next(spec);
+        if (!Number.isSafeInteger(pv) || Math.abs(pv) > 0x7fffffff) throw TypeError("Format precision must be an int");
+        prec = pv < 0 ? null : pv;
+      } else if (precStr !== undefined) prec = precStr === "" ? 0 : +precStr;
+      if (width > FORMAT_BUFFER * 4) width = FORMAT_BUFFER * 4; // output is truncated to 4095 bytes anyway
+      const pad = (body, prefix = "", numeric = false) => {
+        const n = utf8Length(prefix) + utf8Length(body);
+        if (n >= width) return prefix + body;
+        const fill = width - n;
+        if (left) return prefix + body + " ".repeat(fill);
+        if (zero && numeric) return prefix + "0".repeat(fill) + body;
+        return " ".repeat(fill) + prefix + body;
+      };
+      const sign = neg => (neg ? "-" : plus ? "+" : space ? " " : "");
+      switch (conv) {
+        case "d": case "i": case "u": case "o": case "x": case "X": {
+          if (len === "L") throw Error("Invalid length modifier: %" + spec);
+          const unsigned = conv !== "d" && conv !== "i";
+          const [neg, dec] = intArg(next(spec), len, unsigned, spec);
+          let digits = toBase(dec, conv === "o" ? 8 : conv === "x" || conv === "X" ? 16 : 10);
+          if (conv === "X") digits = digits.toUpperCase();
+          if (prec !== null) { zero = false; digits = prec === 0 && digits === "0" ? "" : digits.padStart(prec, "0"); }
+          let prefix = unsigned ? "" : sign(neg === "-");
+          if (alt && conv === "o" && digits[0] !== "0") digits = "0" + digits;
+          if (alt && (conv === "x" || conv === "X") && dec !== "0") prefix = conv === "x" ? "0x" : "0X";
+          out += pad(digits, prefix, true);
+          break;
+        }
+        case "c": {
+          if (len) throw Error("Wide characters unsupported: %" + spec);
+          let v = next(spec);
+          if (typeof v === "string") { if (v.length !== 1) throw TypeError("%c expects one character"); v = v.charCodeAt(0); }
+          if (!Number.isInteger(v) || v < 0 || v > 0x7f) throw RangeError("%c expects an ASCII character code");
+          out += pad(String.fromCharCode(v));
+          break;
+        }
+        case "s": {
+          if (len) throw Error("Wide strings unsupported: %" + spec);
+          const v = next(spec);
+          if (typeof v !== "string") throw TypeError("%s expects a string");
+          let s = cutNul(v);
+          if (prec !== null) s = utf8Truncate(s, prec);
+          out += pad(s);
+          break;
+        }
+        case "f": case "F": case "e": case "E": case "g": case "G": {
+          if (len && len !== "l" && len !== "L") throw Error("Invalid length modifier: %" + spec);
+          const v = next(spec);
+          if (typeof v !== "number") throw TypeError("%" + conv + " expects a number");
+          const upper = conv === "F" || conv === "E" || conv === "G";
+          const neg = v < 0 || Object.is(v, -0);
+          if (!Number.isFinite(v)) {
+            const word = Number.isNaN(v) ? "nan" : "inf";
+            out += pad(upper ? word.toUpperCase() : word, sign(neg && !Number.isNaN(v)));
+            break;
+          }
+          const p = prec === null ? 6 : prec;
+          if (p > MAX_FLOAT_PRECISION) throw RangeError("Format precision above " + MAX_FLOAT_PRECISION + " unsupported");
+          const abs = Math.abs(v);
+          let body;
+          if (conv === "f" || conv === "F") {
+            body = fixed(abs, p);
+            if (alt && p === 0) body += ".";
+          } else if (conv === "e" || conv === "E") {
+            const [digits, e] = expo(abs, p);
+            body = expText(digits, e, p, alt, upper);
+          } else {
+            const P = p === 0 ? 1 : p;
+            const [digits, e] = expo(abs, P - 1);
+            const X = abs === 0 ? 0 : e;
+            if (P > X && X >= -4) { body = fixed(abs, P - 1 - X); if (alt && !body.includes(".")) body += "."; }
+            else body = expText(digits, X, P - 1, alt, upper);
+            if (!alt) {
+              const at = body.search(/[eE]/);
+              body = at < 0 ? stripZeros(body) : stripZeros(body.slice(0, at)) + body.slice(at);
+            }
+          }
+          out += pad(body, sign(neg), true);
+          break;
+        }
+        default:
+          throw Error("Unsupported format conversion: %" + spec);
+      }
+    }
+    out += format.slice(last);
+    return utf8Truncate(cutNul(out), FORMAT_BUFFER - 1);
+  }
+
+  // ---- ScriptReport ----
+  const UINT32_MAX = 0xffffffff;
+  function checkErrors(errors) {
+    if (errors === null) return null;
+    if (!Array.isArray(errors)) throw TypeError("ScriptReport.errors must be an array or null");
+    return errors;
+  }
+  function Create(errors, maxErrors = 0) {
+    if (!Number.isInteger(maxErrors) || maxErrors < 0 || maxErrors > UINT32_MAX) throw RangeError("maxErrors must be a uint32");
+    const report = {
+      fillErrors: true,        // usually CBaseEngine::scriptsSilentValidation
+      unk10: [],               // own storage, used by the default constructor
+      errors: null,            // usually CBaseEngine::scriptsValidationErrors
+      maxErrors,               // stored, never enforced (as upstream)
+      AddValidationError(format, ...args) { add(report, format, args); },
+      AddBindingError(format, ...args) { add(report, format, args); },
+      HasErrors() { const e = checkErrors(report.errors); return !!e && e.length > 0; },
+      ToString() {
+        const e = checkErrors(report.errors);
+        if (!e || !e.length) return "";
+        if (e.some(x => typeof x !== "string")) throw TypeError("ScriptReport.errors must contain strings");
+        return e.join("\n");
+      }
+    };
+    if (errors === undefined) report.errors = report.unk10; // ScriptReport()
+    else report.errors = checkErrors(errors) ?? (() => { throw TypeError("ScriptReport errors array expected"); })();
+    return Object.seal(report);
+  }
+  function add(report, format, args) {
+    const e = checkErrors(report.errors);
+    if (typeof report.fillErrors !== "boolean") throw TypeError("ScriptReport.fillErrors must be a boolean");
+    if (e && report.fillErrors) e.push(Format(format, args));
+  }
+
+  // ---- adapter: tools/script-report.cjs analyzeScripts() result -> ScriptReport ----
+  // Blocking findings (CONFLICT, ERROR) become validation errors. Warnings are skipped unless
+  // options.warnings is true; NATIVE_FUNC (upstream: "Missing native global function") is then a binding error.
+  function checkAnalysis(result) {
+    if (!result || typeof result !== "object" || result.format !== 1 || !Array.isArray(result.findings)) throw TypeError("Expected a script-report result (format 1)");
+    for (const f of result.findings) {
+      if (!f || typeof f !== "object" || !SEVERITIES.includes(f.severity) || typeof f.code !== "string" || typeof f.message !== "string" || !Array.isArray(f.refs)) {
+        throw TypeError("Invalid script-report finding");
+      }
+      for (const r of f.refs) {
+        if (!r || typeof r !== "object" || typeof r.file !== "string" || !Number.isInteger(r.line) || (r.plugin !== null && r.plugin !== undefined && typeof r.plugin !== "string")) {
+          throw TypeError("Invalid script-report reference");
+        }
+      }
+    }
+  }
+  const refText = refs => refs.map(r => " at " + r.file + ":" + r.line + (r.plugin ? " (" + r.plugin + ")" : "")).join(",");
+  function FromAnalysis(result, options = {}) {
+    if (!options || typeof options !== "object") throw TypeError("Invalid FromAnalysis options");
+    for (const k of Object.keys(options)) if (!["errors", "maxErrors", "warnings"].includes(k)) throw TypeError("Unknown FromAnalysis option: " + k);
+    checkAnalysis(result);
+    const report = Create(options.errors, options.maxErrors ?? 0);
+    for (const f of result.findings) {
+      const args = [f.severity, f.code, f.message, refText(f.refs)];
+      if (f.severity !== "WARN") report.AddValidationError("[%s] %s: %s%s", ...args);
+      else if (options.warnings === true) {
+        if (f.code === "NATIVE_FUNC") report.AddBindingError("[%s] %s: %s%s", ...args);
+        else report.AddValidationError("[%s] %s: %s%s", ...args);
+      }
+    }
+    return report;
+  }
+
+  // ---- sdk.rtti.CreateScripted: blocked ----
+  // Upstream: IRTTISystem::CreateScriptedClass/Enum/Bitfield (RTTISystem.hpp). CyberMP exposes no runtime
+  // script type registration (https://docs.cyber.mp/reference/client/working-with-game-natives/ covers calls
+  // into existing types only) and documents no way to ship new script types to clients.
+  const UNAVAILABLE = "CreateScripted unavailable: CyberMP has no runtime script type registration and documents no way " +
+    "to load new script types on clients (tools/gen-scripted-types.cjs only writes local authoring stubs)";
+  const unavailable = () => { throw Error(UNAVAILABLE); };
+  const Scripted = Object.freeze({CreateScripted: unavailable, CreateScriptedClass: unavailable, CreateScriptedEnum: unavailable,
+    CreateScriptedBitfield: unavailable, available: false, message: UNAVAILABLE});
+
+  // Plugin view: same functions, gated by the plugin liveness check (reports already created stay usable,
+  // they are plain values).
+  function forPlugin(requireActive) {
+    if (typeof requireActive !== "function") throw TypeError("Invalid requireActive");
+    const gated = fn => (...a) => { requireActive(); return fn(...a); };
+    return Object.freeze({
+      ScriptReport: Object.freeze({Create: gated(Create), Format: gated(Format), FromAnalysis: gated(FromAnalysis), FORMAT_BUFFER}),
+      Scripted
+    });
+  }
+
+  return Object.freeze({
+    ScriptReport: Object.freeze({Create, Format, FromAnalysis, FORMAT_BUFFER}),
+    Scripted, forPlugin,
+    capabilities: Object.freeze({scriptReport: true, engineReports: false, createScripted: false})
+  });
+})();
+
 // Typed game-function call layer over documented CyberMP natives (client only).
 // Source-level adaptation of RED4ext.SDK ExecuteFunction/GetSystem/Variant/TweakDB/SystemUpdate/IGameSystem.
 // Every host access goes through call(); every call site cites its docs.cyber.mp page.
-function createGameNatives({side, mp, report, requireStage, hashing=null, values=null, rtti=null, versionProbes=null, preloadGlobals=[]}) {
+function createGameNatives({side, mp, report, requireStage, hashing=null, values=null, rtti=null, versionProbes=null, preloadGlobals=[], flatValues=null}) {
   if (!['client','server'].includes(side)) throw Error('Invalid game natives side');
   if (typeof report !== 'function' || typeof requireStage !== 'function') throw Error('Invalid game natives wiring');
   const DOC = Object.freeze({
@@ -6507,10 +7335,68 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
     return Object.freeze({major:+maj, minor:+min[0], patch:+min[1], prerelease:Object.freeze({type:0, number:0})});
   }
 
+  // Mod members are refused before any host access: CyberMP does not document them. Same lists as
+  // tools/gen-mpclasses-catalog.cjs MOD_STATICS/MOD_CLASSES (Codeware ed211b95, TweakXL 4ba1ac07, ArchiveXL 341ebd5a,
+  // pinned in MOD_SOURCES there) and src/game-facades.js MOD_GETTERS. ScriptGameInstance.GetSystemRequestsHandler is
+  // @addMethod(GameInstance) in Codeware scripts/UI/inkSystemRequestsHandler.reds.
+  const MOD_GETTERS = new Set(['ResourceDepot','InkSystem','SystemRequestsHandler','DynamicEntitySystem','OpenWorldSystem',
+    'StaticEntitySystem','WorldStateSystem','CallbackSystem','ScriptableServiceContainer']);
+  const INK_REFS = 'Border Cache Canvas Circle Flex Grid HorizontalPanel Image Mask Rectangle ScrollArea Shape Text UniformGrid VerticalPanel Video VirtualCompound';
+  const MOD_STATIC_MEMBERS = new Map([
+    ['ScriptGameInstance', [...MOD_GETTERS].map(n => 'Get' + n)], ['EngineTime', ['GetFrequency','FromTicks','ToTicks']],
+    ['entEntityID', ['FromHash','ToHash']], ['gamePersistentID', ['ForEntity','ForComponent','ToHash']],
+    ['physicsTraceResult', ['GetHitObject','GetHitEntity']], ['inkWidgetLibraryReference', ['Create']], ['inkWidgetReference', ['Create','Set']],
+    ...INK_REFS.split(' ').map(n => ['ink' + n + 'WidgetReference', ['Create']]),
+    ['GenericMessageNotification', ['Show','ShowInput']], ['meshMeshAppearance', ['SetMesh','ResetMaterialCache']],
+    ['inkWidgetLibraryResourceWrapper', ['Create','SetPath']], ['gamedataTDBIDHelper', ['FromNumber']],
+    ['gamedataTweakDBInterface', ['GetFlat','GetRecord','GetRecords','GetRecordCount','GetRecordByIndex','GetRecordIDs']]
+  ].map(([k, v]) => [k, new Set(v)]));
+  // MOD_CLASSES names of the generator, plus ScriptableEnv (derives from ScriptableService); tests check they stay equal.
+  const MOD_CLASS_KEYS = new Set(('CallbackSystem CallbackSystemEvent CallbackSystemHandler CallbackSystemTarget AxisInputEvent ' +
+    'EntityBuilderEvent EntityComponentEvent EntityLifecycleEvent GameSessionEvent inkWidgetSpawnEvent ' +
+    'KeyInputEvent ResourceEvent VehicleLightControlEvent ComponentTarget DynamicEntityTarget EntityTarget ' +
+    'inkWidgetTarget InputTarget ResourceTarget StaticEntityTarget ResourceDepot ResourceHelper ResourceAsyncRef ' +
+    'ResourceRef ResourceToken SoundBanksJson SoundBankEntry ResetSecuritySystemNetwork JobGroup JobQueue ' +
+    'EntityBuilderAppearanceWrapper EntityBuilderTemplateWrapper EntityBuilderWrapper Codeware Reflection ' +
+    'ReflectionClass ReflectionBitfield ReflectionConst ReflectionEnum ReflectionFunc ReflectionMemberFunc ' +
+    'ReflectionStaticFunc ReflectionProp ReflectionType ScriptableService ScriptableServiceContainer ' +
+    'ScriptableServiceContainerState StackTraceEntry inkComponent inkKeyInputEvent inkLayerWrapper inkSystem ' +
+    'CommunityEntryWrapper CommunityWrapper DynamicEntityEvent DynamicEntitySpec DynamicEntityState ' +
+    'DynamicEntitySystem DynamicEntitySystemPS WorldNodeSetupWrapper OpenWorldActivityRequest ' +
+    'OpenWorldActivityState OpenWorldSystem PopulationSpawnerWrapper StaticEntitySpec StaticEntitySystem ' +
+    'WorldStateSystem TweakDBManager TweakDBBatch ScriptableTweak TweakXL ArchiveXL PuppetStateSystem ScriptableEnv').split(' '));
+  const modGetter = name => { if (MOD_GETTERS.has(name)) throw Error('Mod-provided getter refused (not documented by CyberMP): ScriptGameInstance.Get' + name); };
+  // Identity check of a host target against the class objects under mp.game named above (MpClasses keys,
+  // https://docs.cyber.mp/reference/client/api/global/mpclient/). Property reads only, done once, never a host call.
+  let modTargets = null;
+  const peek = k => { try { const v = game?.[k]; return hostRef(v) ? v : null; } catch (_) { return null; } };
+  function refuseModTarget(target, name) {
+    if (!modTargets) {
+      modTargets = new Map();
+      for (const cls of [...MOD_STATIC_MEMBERS.keys(), ...MOD_CLASS_KEYS]) { const v = peek(cls); if (v && !modTargets.has(v)) modTargets.set(v, cls); }
+    }
+    const cls = modTargets.get(target);
+    if (cls === undefined) return;
+    if (MOD_STATIC_MEMBERS.get(cls)?.has(name)) throw Error('Mod-provided static refused (not documented by CyberMP): ' + cls + '.' + name);
+    if (MOD_CLASS_KEYS.has(cls)) throw Error('Mod-provided MpClasses entry refused (not documented by CyberMP): ' + cls);
+  }
+
   let stopped = false;
   let version = null, versionStatus = client ? 'unresolved' : 'unavailable';
-  const probes = (Array.isArray(versionProbes) && versionProbes.length ? versionProbes : [['GetSystemRequestsHandler','GetGameVersion']])
-    .map(p => Object.freeze(Array.from(p, nativeName)));
+  // Default probe (versionProbes null): new mp.game.inkMenuScenario().GetSystemRequestsHandler().GetGameVersion(), vanilla
+  // members only (client-types inkMenuScenario/inkISystemRequestsHandler; Codeware merely calls GetSystemRequestsHandler in
+  // scripts/UI/inkSystemRequestsHandler.reds and adds only fields to the handler, scripts/Base/Addons/inkISystemRequestsHandler.reds).
+  // The Codeware static ScriptGameInstance.GetSystemRequestsHandler stays refused. No documented CyberMP API returns the game
+  // version, so the probe is host-gated. An embedder array replaces the default ([] = no probe); each chain starts at
+  // ScriptGameInstance and its first step is checked against MOD_GETTERS. Nothing resolved -> status 'failed'.
+  const defaultProbe = versionProbes === null || versionProbes === undefined;
+  if (!defaultProbe && !Array.isArray(versionProbes)) throw Error('Invalid game version probes');
+  const probes = (defaultProbe ? [] : versionProbes).map(p => {
+    if (!Array.isArray(p) || !p.length || p.length > 8) throw Error('Invalid game version probe');
+    const chain = Object.freeze(Array.from(p, nativeName));
+    if (chain[0].startsWith('Get')) modGetter(chain[0].slice(3));
+    return chain;
+  });
   const gameVersion = Object.freeze({
     get: () => version,
     status: () => versionStatus,
@@ -6519,11 +7405,22 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
       if (version) return version;
       requireStage(LOADED);
       let raw = null;
-      for (const chain of probes) {
+      if (defaultProbe) {
         try {
-          // Host-gated: a game script method reached through the documented generic native access
-          // (https://docs.cyber.mp/reference/client/working-with-game-natives/), not a CyberMP-specific API; CyberMP's
-          // page for extended__inkISystemRequestsHandler lists only StartMainMenu. Missing/failing -> status 'failed'.
+          if (typeof game?.inkMenuScenario !== 'function') throw Error('CyberMP API unavailable: inkMenuScenario');
+          // new mp.game.X() constructors of MpClasses: https://docs.cyber.mp/reference/client/api/global/mpclient/
+          const scenario = new game.inkMenuScenario();
+          // Vanilla inkMenuScenario.GetSystemRequestsHandler and inkISystemRequestsHandler.GetGameVersion (client-types), DOC.natives
+          const handler = syncResult(call(scenario, 'GetSystemRequestsHandler', [], DOC.natives));
+          if (!hostRef(handler)) throw Error('Unexpected host result: GetSystemRequestsHandler');
+          const v = syncResult(call(handler, 'GetGameVersion', [], DOC.natives));
+          if (typeof v === 'string' && v.length && v.length <= 64) raw = v;
+        } catch (_) { /* default probe missing or failed: 'failed' unless an embedder chain answers */ }
+      }
+      for (const chain of raw === null ? probes : []) {
+        try {
+          // Embedder-supplied chain: ScriptGameInstance getters and game script methods reached through the documented
+          // generic native access (https://docs.cyber.mp/reference/client/working-with-game-natives/). Missing/failing -> 'failed'.
           let owner = game?.ScriptGameInstance;
           for (const step of chain) owner = syncResult(call(owner, step, [], DOC.natives));
           if (typeof owner === 'string' && owner.length && owner.length <= 64) { raw = owner; break; }
@@ -6551,16 +7448,27 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
     RUNTIME, RUNTIME_VERSION_2_50:RUNTIME_2_50, RUNTIME_VERSION_INDEPENDENT:INDEPENDENT, parsePatch
   });
 
-  const capabilities = Object.freeze({
-    gameCalls: client && hostRef(game),
-    scriptGameInstance: client && hostRef(game?.ScriptGameInstance),
-    variants: client && has(game, 'toVariant') && has(game, 'fromVariant'),
-    localVariants: !!rtti && (has(rtti, 'GetType') || has(rtti, 'Validate')),
-    nativeFunctionBinding: client && has(game, 'override'),
-    systemUpdate: client && has(mp, 'setTick') && has(mp, 'clearTick'),
-    launchParameters: client && (has(mp, 'getLauncherSettings') || has(mp, 'getLauncherSettingsJSON')),
-    tweakDB: client && ['getFlat','getRecord','getRecords','query','setFlat','setFlats','setFlatNoUpdate','updateRecord','createRecord'].every(n => has(game?.TweakDB, n)),
-    gameVersion: client ? 'deferred' : false
+  // Every flag is an accessor that reads the host when it is read. CyberMP binds mp.game.TweakDB at onTweak and the game
+  // classes and globals (ScriptGameInstance, inkMenuScenario, ...) at onInit (DOC.lifecycle: "onInit - Game classes
+  // bound"), also when the resource restarts in a loaded world; only the bridge helpers exist when the script starts.
+  // Measured on a real client (game 2.5): a value computed here once stayed false for scriptGameInstance and tweakDB
+  // although the calls worked after the world loaded. A flag is therefore false before its stage and true afterwards.
+  const liveFlags = defs => {
+    const flags = {};
+    for (const [name, get] of Object.entries(defs)) Object.defineProperty(flags, name, {enumerable:true, get});
+    return Object.freeze(flags);
+  };
+  const capabilities = liveFlags({
+    gameCalls: () => client && hostRef(game),
+    scriptGameInstance: () => client && hostRef(game?.ScriptGameInstance),
+    variants: () => client && has(game, 'toVariant') && has(game, 'fromVariant'),
+    localVariants: () => !!rtti && (has(rtti, 'GetType') || has(rtti, 'Validate')),
+    nativeFunctionBinding: () => client && has(game, 'override'),
+    systemUpdate: () => client && has(mp, 'setTick') && has(mp, 'clearTick'),
+    launchParameters: () => client && (has(mp, 'getLauncherSettings') || has(mp, 'getLauncherSettingsJSON')),
+    tweakDB: () => client && ['getFlat','getRecord','getRecords','query','setFlat','setFlats','setFlatNoUpdate','updateRecord','createRecord'].every(n => has(game?.TweakDB, n)),
+    // 'deferred' once a probe can run: an embedder chain, or the default probe when the inkMenuScenario class is bound.
+    gameVersion: () => client && (probes.length > 0 || (defaultProbe && typeof game?.inkMenuScenario === 'function')) ? 'deferred' : false
   });
 
   // Cleanup tracking: a manual unregister also removes its entry from entry.cleanups.
@@ -6733,7 +7641,14 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
     if (!has(hashing, 'Murmur3_32')) throw Error('Hashing unavailable');
     return hashing.Murmur3_32(typeName); // TweakDB-inl.hpp: CreateTDBRecord(aBaseMurmur3 = Murmur3 of record type name).
   };
-  const undocumented = ['AddQuery','ReplaceQuery','HasQuery','AddFlat','AddFlats','RemoveFlat','RemoveRecord','CreateFlatValue','GetDefaultFlatValue','AddGroupTag','ReplaceGroupTag','HasGroupTag'];
+  const undocumented = ['AddQuery','ReplaceQuery','AddFlat','AddFlats','RemoveFlat','RemoveRecord','CreateFlatValue','AddGroupTag','ReplaceGroupTag','HasGroupTag'];
+  // GetDefaultFlatValue: SDK default-constructor values from src/engine-layouts.js FlatValues (pure, both sides), not values
+  // read from the game (TweakDB::defaultValues is process memory). Without that module it throws, never guesses.
+  const defaultFlat = has(flatValues, 'GetDefaultFlatValue') ? flatValues.GetDefaultFlatValue : null;
+  const getDefaultFlatValue = typeName => {
+    if (!defaultFlat) throw Error('TweakDB.GetDefaultFlatValue unavailable: engine layouts not bundled');
+    return defaultFlat(typeName);
+  };
   const SAVE_HOOKS = ['OnGameSave','OnGameLoad','OnGamePaused','OnGameResumed','OnStreamingWorldLoaded','OnBeforeGameSave','OnAfterGameSave','OnGameRestored','OnGamePrepared','IsSavingLocked'];
   const SYSTEM_HOOKS = ['OnInitialize','OnWorldAttached','OnAfterWorldAttach','OnBeforeWorldDetach','OnWorldDetached','OnAfterWorldDetach','OnUninitialize','OnUpdate'];
   const updateConstants = {UpdateTickGroup, UpdateBucketEnum, UpdateBucketMask, UpdateBucketStage};
@@ -6743,10 +7658,12 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
     const tweak = {Get:deny, RecordBaseHash:n => { requireActive(); return recordBaseHash(n); }};
     for (const n of ['GetFlatValue','GetValue','TryGetValue','GetRecord','TryGetRecord','GetRecordsByType','Query','TryQuery','CreateRecord','UpdateRecord','SetFlat','SetFlats','SetFlatNoUpdate']) tweak[n] = deny;
     for (const n of undocumented) tweak[n] = () => { throw Error('TweakDB.' + n + ' unavailable: not documented by CyberMP'); };
+    tweak.HasQuery = deny;
+    tweak.GetDefaultFlatValue = n => { requireActive(); return getDefaultFlatValue(n); };
     const launch = () => { throw Error('LaunchParameters are client-only on CyberMP'); };
     return Object.freeze({
       side, capabilities,
-      ExecuteGlobalFunction:deny, ExecuteFunction:deny, GetClass:deny, New:deny,
+      ExecuteGlobalFunction:deny, ExecuteFunction:deny, ExecuteStaticFunction:deny, GetClass:deny, New:deny,
       ScriptGameInstance:Object.freeze({Get:deny, GetSystem:deny, GetSingleton:deny}),
       Variant:Object.freeze({ToVariant:deny, FromVariant:deny,
         Local:(t, v) => { requireActive(); return makeLocalVariant(t, v); },
@@ -6780,16 +7697,20 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
     }
     function ExecuteFunction(target, name, ...args) {
       gate(LOADED); nativeName(name);
-      // Static calls through mp.game.<Class> are not documented by CyberMP: blocked.
-      if (typeof target === 'string') throw Error('ExecuteFunction(className) unavailable: static class calls not documented by CyberMP');
+      // Static calls on mp.game.<Class> (MpClasses: https://docs.cyber.mp/reference/client/api/global/mpclient/) go through
+      // ExecuteStaticFunction in src/natives-classes.js, which checks them against the client-types 2.7.1 catalog.
+      if (typeof target === 'string') throw Error('ExecuteFunction(className): use ExecuteStaticFunction for static class calls');
       if (!hostRef(target)) throw Error('Expected host object');
       if (target === game) throw Error('Use ExecuteGlobalFunction for mp.game members');
+      refuseModTarget(target, name);
       // Instance methods on host objects (e.g. player.GetEntityID()): https://docs.cyber.mp/reference/client/working-with-game-natives/
       return syncResult(call(target, name, args, DOC.natives));
     }
-    // JS constructors and class objects under mp.game are not documented by CyberMP: blocked, never guessed.
-    function GetClass() { live(); throw Error('GetClass unavailable: not documented by CyberMP'); }
-    function New() { live(); throw Error('New unavailable: not documented by CyberMP'); }
+    // Class objects and constructors under mp.game are documented (MpClasses, new mp.game.X(...) in the guides); they are
+    // served by src/natives-classes.js. core.js replaces these placeholders; they only throw when that module is not wired.
+    function ExecuteStaticFunction() { live(); throw Error('ExecuteStaticFunction unavailable: natives-classes not wired'); }
+    function GetClass() { live(); throw Error('GetClass unavailable: natives-classes not wired'); }
+    function New() { live(); throw Error('New unavailable: natives-classes not wired'); }
     const sgi = Object.freeze({
       Get() {
         gate(LOADED);
@@ -6798,7 +7719,7 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
         return s;
       },
       GetSystem(name) {
-        gate(LOADED); nativeName(name);
+        gate(LOADED); nativeName(name); modGetter(name);
         const s = game?.ScriptGameInstance;
         // ScriptGameInstance.Get<Name>(): https://docs.cyber.mp/reference/client/working-with-game-natives/
         // No getSingleton fallback: a class singleton is not a GameInstance system (use GetSingleton explicitly).
@@ -6876,7 +7797,7 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
       live();
       if (!def || typeof def !== 'object') throw Error('Invalid IGameSystem definition');
       for (const k of Object.keys(def)) {
-        if (SAVE_HOOKS.includes(k)) throw Error('IGameSystem save/pause hooks unavailable on CyberMP');
+        if (SAVE_HOOKS.includes(k)) throw Error('IGameSystem save/pause hooks are not GameSystem members (OnStreamingWorldLoaded, OnGamePaused/OnGameResumed and IsSavingLocked: sdk.facades.saveHooks; save/restore hooks blocked)');
         if (!SYSTEM_HOOKS.includes(k) && k !== 'tickGroup') throw Error('Unknown IGameSystem member: ' + k);
       }
       const hooks = {};
@@ -6974,7 +7895,18 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
       GetRecordsByType: typeName => tweakCall('getRecords', [typeName]),
       Query: id => tweakCall('query', [id]),
       TryQuery: id => tryCall('query', id),
-      CreateRecord(id, typeOrValue) { if (typeof typeOrValue !== 'string' || !typeOrValue.length) throw Error('Expected record type or source path'); return tweakCall('createRecord', [id, typeOrValue]); },
+      // HasQuery from the documented query(): a non-empty result proves the query exists. An empty or failed result cannot
+      // tell an empty query from a missing one, so it throws instead of answering false (no setQuery/hasQuery in CyberMP).
+      HasQuery(id) {
+        const r = tweakCall('query', [id]);
+        if (!Array.isArray(r)) throw Error('Unexpected host result: query');
+        if (r.length) return true;
+        throw Error('TweakDB.HasQuery unknown: query returned no ids (empty or missing query)');
+      },
+      // createRecord(key, typeName): the CyberMP Lua reference documents TweakDB:CreateRecord(recordId, typeName) and a separate
+      // CloneRecord; the JS interface only has createRecord. On a real client (game 2.5) the full engine type name
+      // ("gamedataConsumableItem_Record") is accepted, the short name and the path of an existing record return false.
+      CreateRecord(id, typeName) { if (typeof typeName !== 'string' || !typeName.length) throw Error('Expected record type name'); return tweakCall('createRecord', [id, typeName]); },
       UpdateRecord: id => tweakCall('updateRecord', [id]),
       SetFlat: (id, value) => tweakCall('setFlat', [id, value]),
       SetFlats(id, list) { if (!Array.isArray(list)) throw Error('Expected array for setFlats'); return tweakCall('setFlats', [id, list]); },
@@ -6982,12 +7914,13 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
       RecordBaseHash: n => { live(); return recordBaseHash(n); }
     };
     for (const n of undocumented) tweak[n] = () => { throw Error('TweakDB.' + n + ' unavailable: not documented by CyberMP'); };
+    tweak.GetDefaultFlatValue = n => { live(); return getDefaultFlatValue(n); };
     tweak.Get = () => { gate(TWEAK); if (!hostRef(tdb())) throw Error('CyberMP API unavailable: TweakDB'); return frozenTweak; };
     const frozenTweak = Object.freeze(tweak);
 
     return Object.freeze({
       side, capabilities,
-      ExecuteGlobalFunction, ExecuteFunction, GetClass, New,
+      ExecuteGlobalFunction, ExecuteFunction, ExecuteStaticFunction, GetClass, New,
       ScriptGameInstance:sgi, Variant:variant,
       RegisterNativeFunction: spec => register(spec, true),
       RegisterClassFunction: spec => register(spec, false),
@@ -7014,11 +7947,878 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
   });
 }
 
+// Class objects, static calls and constructors under mp.game (MpClasses), client only (package natives-core).
+// Source-level adaptation of RED4ext.SDK ExecuteFunction(className)/GetClass/NewObject and the CStack part of
+// Scripting/Stack.hpp. CyberMP types mp.game as `MpGame & MpGlobals & MpClasses`
+// (https://docs.cyber.mp/reference/client/api/global/mpclient/); the official guides construct classes with
+// `new mp.game.X(...)`, assign fields on the result and call `mp.game.ScriptGameInstance.Get*()`.
+// Metadata comes from a build-time catalog (tools/gen-mpclasses-catalog.cjs) pinned to @cybermp/client-types@2.7.1.
+// The catalog is the allow-list: entries outside it are refused, nothing is guessed. Every host access cites its page.
+// Only vanilla script classes are reachable: entries and statics the generator marks as mod-provided (Codeware, TweakXL,
+// ArchiveXL; kind 2 and '!') are refused, because those mods are not documented on docs.cyber.mp.
+function createNativesClasses({side, mp, requireStage, catalog=null}) {
+  if (!['client','server'].includes(side)) throw Error('Invalid natives classes side');
+  if (typeof requireStage !== 'function') throw Error('Invalid natives classes wiring');
+  const DOC = Object.freeze({
+    mpclient:'https://docs.cyber.mp/reference/client/api/global/mpclient/',
+    natives:'https://docs.cyber.mp/reference/client/working-with-game-natives/',
+    teleport:'https://docs.cyber.mp/guides/client/teleporting-player/',
+    spawning:'https://docs.cyber.mp/guides/client/spawning-player/'
+  });
+  const PIN = Object.freeze({source:'@cybermp/client-types', version:'2.7.1'});
+  const client = side === 'client';
+  const game = client ? mp?.game : null;
+  const hostRef = v => (v !== null && typeof v === 'object') || typeof v === 'function';
+  const fail = (msg, docUrl) => { const e = Error(msg); if (docUrl) e.docUrl = docUrl; return e; };
+  function call(owner, name, args, docUrl) {
+    if (typeof owner?.[name] !== 'function') throw fail('CyberMP API unavailable: ' + name, docUrl);
+    return owner[name](...args);
+  }
+  const syncResult = r => {
+    if (r && typeof r.then === 'function') { Promise.resolve(r).catch(() => {}); throw Error('Async native result not supported'); }
+    return r;
+  };
+  const blocked = new Set(['constructor','prototype','__proto__','__defineGetter__','__defineSetter__','__lookupGetter__','__lookupSetter__',
+    'hasOwnProperty','isPrototypeOf','propertyIsEnumerable','toLocaleString','toString','valueOf']);
+  // CyberMP helpers that share mp.game with MpClasses (precomputed/game.d.ts MpGame); never treated as classes.
+  const reserved = new Set(['TweakDB','hashes','override','observe','observeAfter','observeBefore','observeRaw',
+    'observeAfterRaw','observeBeforeRaw','onInit','onTweak','onGameLoaded','onceGameLoaded','onLocalPlayerSpawned','onInputKeyEvent',
+    'toVariant','fromVariant','getSingleton','getDisplayResolution']);
+  const KEY = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/, IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+  const className = n => {
+    if (typeof n !== 'string' || n.length > 160 || !KEY.test(n) || n.split('.').some(s => blocked.has(s)) || reserved.has(n)) throw Error('Invalid class name');
+    return n;
+  };
+  const memberName = n => { if (typeof n !== 'string' || n.length > 128 || !IDENT.test(n) || blocked.has(n)) throw Error('Invalid native name'); return n; };
+  const LOADED = ['onGameLoaded'];
+  // Defense in depth against a catalog that was not produced by the generator: these keys must be marked as mod
+  // entries (kind 2) and these statics as mod statics ('!'), otherwise the catalog is rejected. The generator lists are
+  // the authority (tools/gen-mpclasses-catalog.cjs MOD_CLASSES/MOD_STATICS, pinned to cited mod commits).
+  const MOD_GUARD = new Set(['TweakDBManager','TweakDBBatch','TweakXL','ScriptableTweak','ArchiveXL','Codeware','Reflection',
+    'ReflectionClass','ReflectionFunc','ReflectionStaticFunc','ReflectionMemberFunc','ScriptableEnv','ScriptableService',
+    'ScriptableServiceContainer','CallbackSystem','ResourceDepot','ResourceToken','DynamicEntitySystem','StaticEntitySystem']);
+  const MOD_STATIC_GUARD = new Map([['ScriptGameInstance', ['GetResourceDepot','GetCallbackSystem','GetDynamicEntitySystem',
+    'GetStaticEntitySystem','GetWorldStateSystem','GetOpenWorldSystem','GetInkSystem','GetScriptableServiceContainer']],
+    ['gamedataTweakDBInterface', ['GetFlat','GetRecord','GetRecords','GetRecordCount','GetRecordByIndex']]]);
+  const modRefused = cls => Error('Mod-provided MpClasses entry refused (only vanilla script classes are reachable): ' + cls);
+
+  // ---- Catalog (format 2 of tools/gen-mpclasses-catalog.cjs), loaded once and validated before use. ----
+  let table = null, loadError = null, stopped = false;
+  function validate(raw) {
+    if (typeof raw === 'string') { if (raw.length > 16 * 1024 * 1024) throw Error('MpClasses catalog too large'); raw = JSON.parse(raw); }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw Error('Invalid MpClasses catalog');
+    // Format 1 had no mod marking: it is refused so that unmarked mod entries cannot slip through.
+    if (raw.format !== 2 || raw.source !== PIN.source || raw.version !== PIN.version) throw Error('MpClasses catalog must be format 2 of ' + PIN.source + '@' + PIN.version);
+    const rows = raw.rows;
+    if (!Array.isArray(rows) || !rows.length || rows.length > 32768) throw Error('Invalid MpClasses catalog rows');
+    const byKey = new Map();
+    rows.forEach((r, i) => {
+      const bad = () => { throw Error('Invalid MpClasses catalog row ' + i); };
+      if (!Array.isArray(r) || (r.length !== 5 && r.length !== 6)) bad();
+      const [key, parent, kind, statics, fields] = r;
+      try { className(key); } catch (_) { bad(); }
+      if (byKey.has(key)) throw Error('Duplicate MpClasses catalog key: ' + key);
+      if (!(Number.isInteger(parent) && parent >= -1 && parent < rows.length && parent !== i) && !(typeof parent === 'string' && IDENT.test(parent))) bad();
+      if (kind !== 0 && kind !== 1 && kind !== 2) bad();
+      if (typeof statics !== 'string' || !/^(!?[A-Za-z_][A-Za-z0-9_]*\/\d{1,2}\/(-1|\d{1,2})\/\d{1,2}(\.\d{1,2})*(;|$))*$/.test(statics)) bad();
+      if (typeof fields !== 'string' || (fields && !fields.split(',').every(f => IDENT.test(f)))) bad();
+      if (r.length === 6 && (typeof r[5] !== 'string' || !IDENT.test(r[5]))) bad();
+      // Dotted keys are redscript module namespaces of mods; guarded names must be marked too.
+      if (kind !== 2 && (key.includes('.') || MOD_GUARD.has(key))) bad();
+      if (kind === 2 && (statics || fields)) bad();
+      const guard = MOD_STATIC_GUARD.get(key);
+      if (guard && guard.some(n => new RegExp('(^|;)' + n + '/').test(statics))) bad();
+      byKey.set(key, i);
+    });
+    const info = Object.freeze({source:raw.source, version:raw.version, subset:raw.subset === true, fields:raw.fields !== false,
+      entries:rows.length, systems:rows.filter(r => r[2] === 1).length, mods:rows.filter(r => r[2] === 2).length});
+    return {rows, byKey, info, statics:new Map(), fieldSets:new Map()};
+  }
+  function load() {
+    if (table) return table;
+    if (loadError) throw loadError;
+    if (catalog === null || catalog === undefined) throw Error('MpClasses catalog unavailable');
+    try {
+      let raw = typeof catalog === 'function' ? catalog() : catalog;
+      if (raw && typeof raw.then === 'function') { Promise.resolve(raw).catch(() => {}); throw Error('Async MpClasses catalog not supported'); }
+      table = validate(raw);
+      return table;
+    } catch (e) { loadError = e; throw e; } // fail closed for the rest of the session: no half-loaded table
+  }
+  const rowOf = (t, name) => {
+    const i = t.byKey.get(name);
+    if (i === undefined) throw Error('Not an MpClasses entry in ' + PIN.source + '@' + PIN.version + ': ' + name);
+    return i;
+  };
+  function staticsOf(t, i) {
+    let m = t.statics.get(i);
+    if (m) return m;
+    m = new Map();
+    for (const s of t.rows[i][3] ? t.rows[i][3].split(';') : []) {
+      const [n, min, max, shapes] = s.split('/'), mod = n[0] === '!';
+      m.set(mod ? n.slice(1) : n, Object.freeze({min:+min, max:+max, mod, shapes:Object.freeze(shapes.split('.').map(Number))}));
+    }
+    t.statics.set(i, m);
+    return m;
+  }
+  const parentIndex = (t, i) => { const p = t.rows[i][1]; return Number.isInteger(p) && p >= 0 ? p : -1; };
+  // Own plus inherited field names; the chain is bounded so a malformed catalog cannot loop.
+  function fieldsOf(t, i) {
+    let s = t.fieldSets.get(i);
+    if (s) return s;
+    s = new Set();
+    for (let j = i, depth = 0; j >= 0; j = parentIndex(t, j), depth++) {
+      if (depth > 64) throw Error('Invalid MpClasses catalog parent chain');
+      for (const f of t.rows[j][4] ? t.rows[j][4].split(',') : []) s.add(f);
+    }
+    t.fieldSets.set(i, s);
+    return s;
+  }
+  const isSystem = (t, i) => t.rows[i][2] === 1;
+  const isMod = (t, i) => t.rows[i][2] === 2;
+
+  // Flags mean "supplied and not (yet) rejected": they turn false once validation fails. catalogInfo().loaded tells
+  // whether the catalog was validated; core.js copies the flags only after preload() succeeded.
+  const provided = client && catalog !== null && catalog !== undefined;
+  const usable = () => provided && !loadError && !stopped;
+  const capabilities = Object.freeze({
+    get classCatalog() { return usable(); },
+    get staticCalls() { return usable() && hostRef(game); },
+    get constructors() { return usable() && hostRef(game); },
+    get stack() { return client && hostRef(game) && usable(); }
+  });
+
+  const clientOnly = () => { throw Error('Game natives are client-only'); };
+  const frameBlocked = () => { throw Error('CStackFrame unavailable: script VM frames are not accessible on CyberMP'); };
+
+  function forPlugin(entry, requireActive, opts = {}) {
+    if (!entry || !Array.isArray(entry.cleanups) || typeof requireActive !== 'function') throw Error('Invalid plugin entry');
+    if (!client) {
+      const deny = () => { requireActive(); clientOnly(); };
+      return Object.freeze({side, capabilities, ExecuteStaticFunction:deny, GetClass:deny, New:deny,
+        Stack:Object.freeze({CStack:deny, Execute:deny, IsStack:() => false, CStackFrame:frameBlocked, GetParameter:frameBlocked})});
+    }
+    const live = () => { requireActive(); if (stopped) throw Error('Game natives stopped'); };
+    const gate = () => { live(); requireStage(LOADED); };
+    const executeFunction = typeof opts.natives?.ExecuteFunction === 'function' ? opts.natives.ExecuteFunction : null;
+    // Per plugin: a stack needs either ExecuteFunction (instance calls) or a usable catalog (static calls).
+    const caps = Object.freeze({
+      get classCatalog() { return capabilities.classCatalog; },
+      get staticCalls() { return capabilities.staticCalls; },
+      get constructors() { return capabilities.constructors; },
+      get stack() { return !stopped && hostRef(game) && (!!executeFunction || usable()); }
+    });
+
+    function ExecuteStaticFunction(cls, fn, ...args) {
+      gate(); className(cls); memberName(fn);
+      const t = load(), i = rowOf(t, cls);
+      if (isMod(t, i)) throw modRefused(cls);
+      // Instance-typed MpClasses entries (systems) are objects, not classes: static calls on them are an undocumented probe.
+      if (isSystem(t, i)) throw Error('MpClasses system entry is an instance, not a class (static call refused): ' + cls);
+      const sig = staticsOf(t, i).get(fn);
+      if (!sig) throw Error('Not a static function of ' + cls + ' in ' + PIN.source + '@' + PIN.version + ': ' + fn);
+      if (sig.mod) throw Error('Mod-provided static refused (only vanilla script functions are reachable): ' + cls + '.' + fn);
+      // Arity from the 2.7.1 types, where the GameInstance parameter is omitted; the overrides guide shows it in the
+      // native signature ('IsSummoningVehiclesRestricted;GameInstance'), so the host remains the authority.
+      if (args.length < sig.min || (sig.max >= 0 && args.length > sig.max)) throw Error('Static argument count mismatch: ' + cls + '.' + fn);
+      // mp.game.<Class>.<static>(...): https://docs.cyber.mp/reference/client/api/global/mpclient/ (MpClasses) and
+      // https://docs.cyber.mp/guides/client/spawning-player/ (mp.game.ScriptGameInstance.GetStatsSystem()).
+      const owner = game?.[cls];
+      if (!hostRef(owner)) throw fail('CyberMP API unavailable: ' + cls, DOC.mpclient);
+      const r = syncResult(call(owner, fn, args, DOC.natives));
+      // Result shape is undocumented for calls; it is inferred from the tuple return types in
+      // @cybermp/client-types@2.7.1 out/game.d.ts and checked here. The only documented out-parameter shape is for
+      // override returns (https://docs.cyber.mp/guides/client/overrides/#handling-methods-with-out-parameters:
+      // [result, out1, ...], or [out1, ...] for void methods), so only the tuple length from the types is enforced.
+      if (!sig.shapes.includes(0) && !(Array.isArray(r) && sig.shapes.includes(r.length))) throw Error('Static result must be an array of the tuple length declared in the 2.7.1 types: ' + cls + '.' + fn);
+      return r;
+    }
+
+    function plainInit(init) {
+      if (init === undefined || init === null) return [];
+      if (typeof init !== 'object' || Array.isArray(init)) throw Error('Expected plain field object');
+      const proto = Object.getPrototypeOf(init);
+      if (proto !== null && Object.getPrototypeOf(proto) !== null) throw Error('Expected plain field object');
+      const keys = Reflect.ownKeys(init);
+      if (keys.length > 256) throw Error('Too many fields');
+      return keys.map(k => {
+        if (typeof k !== 'string') throw Error('Invalid field name');
+        const d = Object.getOwnPropertyDescriptor(init, k);
+        if (!d.enumerable || !('value' in d)) throw Error('Fields must be plain data properties');
+        return [memberName(k), d.value];
+      });
+    }
+    function New(cls, init, ctorArgs) {
+      gate(); className(cls);
+      const t = load(), i = rowOf(t, cls);
+      if (isMod(t, i)) throw modRefused(cls);
+      if (isSystem(t, i)) throw Error('MpClasses system entry is an instance, not a constructor: ' + cls);
+      const fields = plainInit(init);
+      if (fields.length) {
+        if (!t.info.fields) throw Error('Field metadata unavailable in MpClasses catalog (generated with --no-fields)');
+        const known = fieldsOf(t, i);
+        for (const [k] of fields) if (!known.has(k)) throw Error('Unknown field ' + cls + '.' + k);
+      }
+      const args = ctorArgs === undefined ? [] : ctorArgs;
+      if (!Array.isArray(args) || args.length > 32) throw Error('Expected constructor argument array');
+      // new mp.game.X(...args): https://docs.cyber.mp/guides/client/teleporting-player/ (new mp.game.Vector4(x, y, z, 1.0))
+      const C = game?.[cls];
+      if (typeof C !== 'function') throw fail('CyberMP API unavailable: ' + cls, DOC.teleport);
+      const obj = new C(...args);
+      if (!hostRef(obj)) throw Error('Constructor returned no object: ' + cls);
+      // Field assignment on the new object: https://docs.cyber.mp/guides/client/spawning-player/ (modifier.statType = ...)
+      for (const [k, v] of fields) obj[k] = v;
+      return obj;
+    }
+
+    // Wrappers are cached per plugin and dropped on unload.
+    const wrappers = new Map();
+    entry.cleanups.push(() => wrappers.clear());
+    function GetClass(cls) {
+      live(); className(cls);
+      const cached = wrappers.get(cls);
+      if (cached) return cached;
+      const t = load(), i = rowOf(t, cls);
+      const system = isSystem(t, i), mod = isMod(t, i), p = t.rows[i][1];
+      const parent = Number.isInteger(p) ? (p >= 0 ? t.rows[p][0] : null) : p;
+      const sigs = staticsOf(t, i);
+      const staticNames = Object.freeze([...sigs.keys()].filter(n => !sigs.get(n).mod));
+      const modStatics = Object.freeze([...sigs.keys()].filter(n => sigs.get(n).mod));
+      const refuse = what => () => {
+        live();
+        if (mod) throw modRefused(cls);
+        throw Error('MpClasses system entry is an instance, not a class (' + what + ' refused): ' + cls);
+      };
+      const w = Object.freeze({
+        name:cls, kind:mod ? 'mod' : system ? 'system' : 'class', parent, declName:t.rows[i][5] || cls,
+        probe:system || mod, // systems and mod entries: anything beyond metadata is refused here
+        statics:staticNames, modStatics,
+        Fields() { live(); return t.info.fields && !mod ? Object.freeze([...fieldsOf(t, i)]) : null; },
+        HasStatic(fn) { live(); memberName(fn); return !system && !mod && staticNames.includes(fn); },
+        IsA(other) {
+          live(); className(other);
+          for (let j = i, depth = 0; j >= 0; j = parentIndex(t, j), depth++) { if (depth > 64) throw Error('Invalid MpClasses catalog parent chain'); if (t.rows[j][0] === other) return true; }
+          return false;
+        },
+        New: system || mod ? refuse('New') : (init, ctorArgs) => New(cls, init, ctorArgs),
+        Static: system || mod ? refuse('Static') : (fn, ...args) => ExecuteStaticFunction(cls, fn, ...args)
+      });
+      wrappers.set(cls, w);
+      return w;
+    }
+
+    // ---- Limited CStack: {context, args, result} executed through ExecuteFunction / ExecuteStaticFunction. ----
+    const stacks = new WeakMap();
+    function CStack(context, args) {
+      live();
+      const list = args === undefined ? [] : args;
+      if (!Array.isArray(list) || list.length > 32) throw Error('Expected CStack argument array');
+      if (typeof context === 'string') className(context);
+      else if (!hostRef(context)) throw Error('CStack context must be a host object or an MpClasses name');
+      const state = {result:undefined, executed:false};
+      const s = Object.freeze({
+        context, args:Object.freeze(list.slice()),
+        get result() { return state.result; },
+        get executed() { return state.executed; }
+      });
+      stacks.set(s, state);
+      return s;
+    }
+    function Execute(stack, fn) {
+      live();
+      const state = stacks.get(stack);
+      if (!state) throw Error('Not a CStack created by this plugin');
+      memberName(fn);
+      let r;
+      if (typeof stack.context === 'string') r = ExecuteStaticFunction(stack.context, fn, ...stack.args); // refuses mod entries
+      else {
+        if (!executeFunction) throw Error('CyberMP API unavailable: ExecuteFunction');
+        r = executeFunction(stack.context, fn, ...stack.args); // game-natives.js, working-with-game-natives page
+      }
+      state.result = r; state.executed = true;
+      return true;
+    }
+
+    return Object.freeze({
+      side, capabilities:caps, ExecuteStaticFunction, GetClass, New,
+      Stack:Object.freeze({CStack, Execute, IsStack:s => stacks.has(s), CStackFrame:frameBlocked, GetParameter:frameBlocked})
+    });
+  }
+
+  function stop() { stopped = true; table = null; }
+  const catalogInfo = () => Object.freeze({provided, loaded:!!table, error:loadError ? String(loadError.message) : null, info:table ? table.info : null});
+  return Object.freeze({forPlugin, capabilities, catalogInfo, stop, preload: () => { if (stopped) throw Error('Game natives stopped'); return load().info; }});
+}
+
+// Facades over host handles reached through documented CyberMP natives (client only).
+// Source-level adaptation of RED4ext.SDK physics Trace, CGameEngine (read-only view plus client Terminate), the gamesystem
+// interfaces, the IGameSystem streaming and pause hooks, entEntity, inkWidget and ISerializable. No layouts, no addresses.
+// Every host access goes through call(). Each call site cites a docs.cyber.mp page, or the vanilla game script member
+// reached through the documented generic native access (names as in NativeDB, https://nativedb.red4ext.com/, which the
+// natives guide prescribes; signatures checked against @cybermp/client-types@2.7.1 out/game.d.ts, MIT).
+function createGameFacades({side, mp, report, requireStage, allowTerminate=false}) {
+  if (!['client','server'].includes(side)) throw Error('Invalid game facades side');
+  if (typeof report !== 'function' || typeof requireStage !== 'function') throw Error('Invalid game facades wiring');
+  if (typeof allowTerminate !== 'boolean') throw Error('allowTerminate must be boolean');
+  const DOC = Object.freeze({
+    natives:'https://docs.cyber.mp/reference/client/working-with-game-natives/',
+    mpgame:'https://docs.cyber.mp/reference/client/api/global/mpgame/',
+    mpclient:'https://docs.cyber.mp/reference/client/api/global/mpclient/',
+    resolution:'https://docs.cyber.mp/reference/client/api/global/mpgame/#getdisplayresolution',
+    teleport:'https://docs.cyber.mp/guides/client/teleporting-player/',
+    requests:'https://docs.cyber.mp/reference/client/api/natives/extended__inkisystemrequestshandler/',
+    loading:'https://docs.cyber.mp/reference/client/api/natives/loadingscreensystem/',
+    entity:'https://docs.cyber.mp/reference/client/api/natives/extended__ententity/',
+    setTick:'https://docs.cyber.mp/reference/client/api/global/mpclient/#settick',
+    clearTick:'https://docs.cyber.mp/reference/client/api/global/mpclient/#cleartick',
+    types:'https://unpkg.com/@cybermp/client-types@2.7.1/precomputed/game.d.ts'
+  });
+  const client = side === 'client';
+  const game = client ? mp?.game : null;
+  const has = (o, n) => typeof o?.[n] === 'function';
+  const hostRef = v => (v !== null && typeof v === 'object') || typeof v === 'function';
+  // The single host access helper. docUrl is attached to the error for diagnostics.
+  function call(owner, name, args, docUrl) {
+    if (typeof owner?.[name] !== 'function') { const e = Error('CyberMP API unavailable: ' + name); e.docUrl = docUrl; throw e; }
+    const r = owner[name](...args);
+    if (r && typeof r.then === 'function') { Promise.resolve(r).catch(() => {}); throw Error('Async native result not supported: ' + name); }
+    return r;
+  }
+  const bad = name => { throw Error('Unexpected host result: ' + name); };
+  const asyncKinds = ['AsyncFunction','GeneratorFunction','AsyncGeneratorFunction'];
+  const syncFn = (fn, what) => { if (typeof fn !== 'function' || asyncKinds.includes(fn.constructor?.name)) throw Error('Invalid synchronous ' + what); return fn; };
+  const blocked = new Set(['constructor','prototype','__proto__','__defineGetter__','__defineSetter__','__lookupGetter__','__lookupSetter__']);
+  const className = (n, dots) => {
+    if (typeof n !== 'string' || !(dots ? /^[A-Za-z_][A-Za-z0-9_.]{0,255}$/ : /^[A-Za-z_][A-Za-z0-9_]{0,127}$/).test(n) || blocked.has(n)) throw Error('Invalid class name');
+    return n;
+  };
+  const cname = (v, what) => { if (typeof v !== 'string' || !v.length || v.length > 256 || /[\x00-\x1f]/.test(v)) throw Error('Invalid ' + what); return v; };
+  const num = (v, what) => { if (typeof v !== 'number' || !Number.isFinite(v)) throw Error('Invalid ' + what); return v; };
+  const vec = (v, keys, what) => { if (!hostRef(v)) throw Error('Invalid ' + what); const o = {}; for (const k of keys) o[k] = num(v[k], what + '.' + k); return o; };
+  const readVec = (v, keys, what) => { let o; try { o = vec(v, keys, what); } catch (_) { bad(what); } return Object.freeze(o); };
+  const boolR = (r, n) => typeof r === 'boolean' ? r : bad(n);
+  const strR = (r, n) => typeof r === 'string' ? r : bad(n);
+  const refR = (r, n) => hostRef(r) ? r : bad(n);
+  const optRef = (r, n) => r === null || r === undefined ? null : refR(r, n);
+  const LOADED = ['onGameLoaded'];
+  const sgi = () => game?.ScriptGameInstance; // https://docs.cyber.mp/reference/client/working-with-game-natives/
+
+  // RED4ext.SDK GameEngine.hpp EEngineState and docs.cyber.mp enums/eloadingscreenstate, copied value for value.
+  const EEngineState = Object.freeze({Idle:0, BaseInitialization:1, Initialization:2, Running:3});
+  const ELoadingScreenState = Object.freeze({Started:1, Loading:2, PreEnded:3, Hidden:4});
+  // Scripting/Natives/physicsTraceResult.hpp: 12 named fields; the host exposes 3 (client-types physicsTraceResult).
+  const TRACE_FIELDS = Object.freeze(['position','normal','material','transform','unk40','proxyID','actorIndex','shapeIndex','distance','flags','proxyType','simulationType']);
+  const TRACE_HOST_FIELDS = Object.freeze(['position','normal','material']);
+  // Mod-provided members are refused: CyberMP does not document them (tools/gen-mpclasses-catalog.cjs MOD_STATICS/MOD_CLASSES,
+  // read from https://github.com/psiberx/cp2077-codeware/tree/ed211b95ddf5a91b0bad8c0da21ba2887b6dcca4). In particular
+  // ScriptGameInstance.GetSystemRequestsHandler is @addMethod(GameInstance) in Codeware scripts/UI/inkSystemRequestsHandler.reds
+  // and stays refused. inkISystemRequestsHandler is reached without it, see requests() below.
+  const MOD_GETTERS = new Set(['ResourceDepot','InkSystem','SystemRequestsHandler','DynamicEntitySystem','OpenWorldSystem',
+    'StaticEntitySystem','WorldStateSystem','CallbackSystem','ScriptableServiceContainer']);
+  const MOD_SYSTEM_TYPES = new Set(['CallbackSystem','ResourceDepot','ScriptableServiceContainer','inkSystem','DynamicEntitySystem',
+    'OpenWorldSystem','StaticEntitySystem','WorldStateSystem','PuppetStateSystem']);
+  // Scripting/Natives/gameIGameSystem.hpp hooks, split by what CyberMP lets us observe.
+  const HOOKS_ADAPTED = Object.freeze(['OnStreamingWorldLoaded']);
+  const HOOKS_PAUSE = Object.freeze(['OnGamePaused','OnGameResumed']); // host-gated: IsGamePaused polled through requests()
+  const HOOKS_BLOCKED = Object.freeze(['OnBeforeGameSave','OnAfterGameSave','OnGameRestored','OnGamePrepared']);
+  const PAUSE_POLL_FRAMES = 10; // IsGamePaused is read on every 10th tick: up to 10 frames of latency, one host object per read
+  const HOOKS_IMPOSSIBLE = Object.freeze(['OnGameSave','OnGameLoad']);
+  // inkWidget Get*/Set* pairs present in client-types inkWidget (s CName, n float, b bool, v Vector2, m inkMargin, c HDRColor, e enum).
+  const WIDGET_PAIRS = Object.freeze({Name:'s',Opacity:'n',Visible:'b',Width:'n',Height:'n',Size:'v',Translation:'v',Rotation:'n',Scale:'v',Shear:'v',
+    AnchorPoint:'v',RenderTransformPivot:'v',Margin:'m',Padding:'m',TintColor:'c',Anchor:'e',HAlign:'e',VAlign:'e',SizeRule:'e',SizeCoefficient:'n',
+    FitToContent:'b',Interactive:'b',AffectsLayoutWhenHidden:'b',State:'s'});
+  const VKEYS = {v:['x','y'], m:['left','top','right','bottom'], c:['Red','Green','Blue','Alpha']};
+  const getterOf = k => (k === 'Visible' || k === 'Interactive' ? 'Is' : 'Get') + k;
+
+  // Every flag is an accessor that reads the host when it is read. CyberMP binds the game classes and globals
+  // (ScriptGameInstance, inkMenuScenario, Vector4, IsEP1, ...) at onInit (https://docs.cyber.mp/guides/client/lifecycle/:
+  // "onInit - Game classes bound"), also when the resource restarts in a loaded world; when the script starts only the
+  // bridge helpers and mp.setTick exist. Measured on a real client (game 2.5): values computed here once stayed false for
+  // trace, engineGlobals, gameSystems, pauseEvents and savingLock although the calls worked after the world loaded.
+  const ticks = () => client && has(mp, 'setTick') && has(mp, 'clearTick');
+  // Constructor present; the handler and its methods are checked on each use (natives only after the world loads).
+  const scenarioCtor = () => client && typeof game?.inkMenuScenario === 'function';
+  const liveFlags = defs => {
+    const flags = {};
+    for (const [name, get] of Object.entries(defs)) Object.defineProperty(flags, name, {enumerable:true, get});
+    return Object.freeze(flags);
+  };
+  const capabilities = liveFlags({
+    trace: () => client && has(sgi(), 'GetSpatialQueriesSystem') && typeof game?.Vector4 === 'function',
+    engineGlobals: () => client && ['IsEP1','IsFinal','GetGameInstanceFromEngine'].every(n => has(game, n)),
+    engineTime: () => client && ['GetEngineTime','GetSimTime','GetFrameNumber'].every(n => has(sgi(), n)),
+    displayResolution: () => client && has(game, 'getDisplayResolution'),
+    terminate: () => scenarioCtor() && allowTerminate,
+    mainMenu: () => scenarioCtor(),
+    gameSystems: () => client && hostRef(sgi()),
+    scriptableSystems: () => client && has(sgi(), 'GetScriptableSystemsContainer'),
+    pauseEvents: () => ticks() && scenarioCtor(),
+    streamingWorldLoaded: () => ticks(),
+    savingLock: () => client && has(sgi(), 'IsSavingLocked'),
+    entities: () => client && hostRef(game),
+    widgets: () => client && hostRef(game),
+    serialization: () => client && hostRef(game)
+  });
+  // True once the stage that binds the game classes was dispatched: only then does a missing class mean "not there".
+  const classesBound = () => { try { requireStage(['onInit', 'onGameLoaded']); return true; } catch (_) { return false; } };
+
+  let stopped = false;
+  let terminating = false; // latched after a successful ExitGame request, never reset
+  // inkISystemRequestsHandler without the Codeware getter: new mp.game.inkMenuScenario().GetSystemRequestsHandler().
+  // inkMenuScenario is a vanilla MpClasses entry (client-types out/game.d.ts `class inkMenuScenario extends IScriptable` and the
+  // MpClasses key) and GetSystemRequestsHandler a vanilla native member of it: Codeware only calls it, in the body of its static
+  // (scripts/UI/inkSystemRequestsHandler.reds: return new inkMenuScenario().GetSystemRequestsHandler()), and neither Codeware,
+  // TweakXL nor ArchiveXL declare it. ExitGame/IsGamePaused/StartMainMenu are not added by Codeware either
+  // (scripts/Base/Addons/inkISystemRequestsHandler.reds only adds fields). The lifetime of a scenario created from JS is not
+  // documented, so nothing is cached: every use builds a new scenario and re-reads the handler (host-gated).
+  function requests() {
+    if (typeof game?.inkMenuScenario !== 'function') { const e = Error('CyberMP API unavailable: inkMenuScenario'); e.docUrl = DOC.mpclient; throw e; }
+    // new mp.game.X() constructors of MpClasses (game: MpGame & MpGlobals & MpClasses): DOC.mpclient, DOC.teleport
+    const scenario = refR(new game.inkMenuScenario(), 'inkMenuScenario');
+    // Vanilla inkMenuScenario.GetSystemRequestsHandler -> wref<inkISystemRequestsHandler> (client-types), DOC.natives
+    return refR(call(scenario, 'GetSystemRequestsHandler', [], DOC.natives), 'GetSystemRequestsHandler');
+  }
+  const engineState = () => {
+    if (!client) return null;
+    // Derived from the CyberMP lifecycle stages (https://docs.cyber.mp/guides/client/lifecycle/), not read from the engine.
+    // Stages are sticky (core never forgets one), so the value only goes up: a return to the main menu is not seen.
+    for (const [stage, v] of [['onGameLoaded', 3], ['onInit', 2], ['onTweak', 1]]) { try { requireStage([stage]); return v; } catch (_) { /* not reached */ } }
+    return null;
+  };
+
+  // ---- Streaming and pause watchers: one mp.setTick per runtime polls the host while a watcher exists. ----
+  const WATCH_LIMIT = 512, WATCH_LIMIT_PER_PLUGIN = 64;
+  const watchers = new Set(), perPlugin = new WeakMap();
+  let tickId = null, frame = 0;
+  // pause.status is idle | active | failed here; diagnostics() reports 'unavailable' while idle without the host members.
+  const pause = {status:'idle', paused:null}, stream = {status:'idle', state:null};
+  const kindCount = kind => { let n = 0; for (const w of watchers) if (w.kind === kind) n++; return n; };
+  function emit(kind, hook, onlyInitial) {
+    for (const w of [...watchers]) {
+      if (stopped || !watchers.has(w) || w.kind !== kind || w.hook !== hook || (onlyInitial && !w.initial)) continue;
+      w.initial = false;
+      if (!w.alive()) continue;
+      try { const r = w.fn(Object.freeze({hook, frame})); if (r && typeof r.then === 'function') { Promise.resolve(r).catch(() => {}); throw Error('Async SaveHooks callback not supported'); } }
+      catch (e) { report(w.entry, 'SaveHooks.' + hook, e); }
+    }
+  }
+  function fail(state, kind, phase, e) {
+    state.status = 'failed';
+    const seen = new Set();
+    for (const w of watchers) if (w.kind === kind && !seen.has(w.entry)) { seen.add(w.entry); report(w.entry, phase, e); }
+  }
+  function pollStream() {
+    let state;
+    try {
+      const s = sgi();
+      if (!has(s, 'GetLoadingScreenSystem')) {
+        // No LoadingScreenSystem: only the onGameLoaded stage is known, later loads are not observable.
+        if (stream.status !== 'stage-only') { stream.status = 'stage-only'; emit('stream', 'OnStreamingWorldLoaded', true); }
+        return;
+      }
+      // https://docs.cyber.mp/reference/client/api/natives/loadingscreensystem/ (GetLoadingScreenSystem, GetLoadingScreenState)
+      const lss = refR(call(s, 'GetLoadingScreenSystem', [], DOC.loading), 'GetLoadingScreenSystem');
+      state = call(lss, 'GetLoadingScreenState', [], DOC.loading);
+      if (!Object.values(ELoadingScreenState).includes(state)) bad('GetLoadingScreenState');
+    } catch (e) { fail(stream, 'stream', 'SaveHooks.GetLoadingScreenState', e); return; }
+    const hidden = state === ELoadingScreenState.Hidden, first = stream.state === null;
+    const was = stream.state;
+    stream.status = 'active'; stream.state = state;
+    if (first) { if (hidden) emit('stream', 'OnStreamingWorldLoaded', true); return; }
+    if (hidden && was !== ELoadingScreenState.Hidden) emit('stream', 'OnStreamingWorldLoaded', false);
+  }
+  // Edge detection on IsGamePaused: the first read sets the baseline (no event), each later change emits one hook.
+  function pollPause() {
+    let paused;
+    try {
+      // Vanilla inkISystemRequestsHandler.IsGamePaused (client-types), generic native access: DOC.natives
+      paused = call(requests(), 'IsGamePaused', [], DOC.natives);
+      if (typeof paused !== 'boolean') bad('IsGamePaused');
+    } catch (e) { fail(pause, 'pause', 'SaveHooks.IsGamePaused', e); return; }
+    const was = pause.paused;
+    pause.status = 'active'; pause.paused = paused;
+    if (was !== null && was !== paused) emit('pause', paused ? 'OnGamePaused' : 'OnGameResumed', false);
+  }
+  function onTick() {
+    if (stopped || !watchers.size) return;
+    try { requireStage(LOADED); } catch (_) { return; } // natives only after the world loads (DOC.natives)
+    frame++;
+    if (stream.status !== 'failed' && kindCount('stream')) pollStream();
+    if (pause.status !== 'failed' && kindCount('pause') && (pause.paused === null || frame % PAUSE_POLL_FRAMES === 0)) pollPause();
+  }
+  function startTick() {
+    if (tickId !== null) return;
+    // https://docs.cyber.mp/reference/client/api/global/mpclient/#settick
+    tickId = call(mp, 'setTick', [onTick], DOC.setTick);
+  }
+  function stopTick() {
+    if (tickId === null) return;
+    const id = tickId; tickId = null;
+    // https://docs.cyber.mp/reference/client/api/global/mpclient/#cleartick
+    call(mp, 'clearTick', [id], DOC.clearTick);
+  }
+  function addWatcher(entry, alive, hook, fn) {
+    const isPause = HOOKS_PAUSE.includes(hook);
+    if (!isPause && hook !== 'OnStreamingWorldLoaded') throw Error('Unknown IGameSystem hook: ' + hook);
+    const kind = isPause ? 'pause' : 'stream', state = isPause ? pause : stream;
+    if (!capabilities.streamingWorldLoaded) throw Error('CyberMP API unavailable: setTick');
+    // The inkMenuScenario class is bound at onInit. Before that stage its absence says nothing, so a pause watcher
+    // registered early (in Main, as upstream systems register their hooks) is accepted and the first poll after the world
+    // loads decides: a constructor still missing then fails the pause state and is reported to every observer.
+    if (isPause && classesBound() && !capabilities.pauseEvents) throw Error('CyberMP API unavailable: inkMenuScenario');
+    if (state.status === 'failed') throw Error('SaveHooks.' + hook + ' unavailable: host polling failed');
+    const mine = perPlugin.get(entry) || 0;
+    if (watchers.size >= WATCH_LIMIT) throw Error('SaveHooks registration limit');
+    if (mine >= WATCH_LIMIT_PER_PLUGIN) throw Error('SaveHooks per-plugin registration limit');
+    let loaded = false;
+    try { requireStage(LOADED); loaded = true; } catch (_) { /* before the world loads */ }
+    // A watcher registered before the world loaded receives the first load; later ones only see subsequent loads.
+    const w = {entry, alive, hook, kind, fn, initial:!isPause && !loaded};
+    if (!kindCount(kind)) { if (isPause) { pause.paused = null; pause.status = 'idle'; } else if (stream.status !== 'stage-only') stream.state = null; }
+    watchers.add(w);
+    try { startTick(); } catch (e) { watchers.delete(w); throw e; }
+    perPlugin.set(entry, mine + 1);
+    let on = true;
+    const remove = () => {
+      if (!on) return false;
+      on = false; watchers.delete(w);
+      perPlugin.set(entry, Math.max(0, (perPlugin.get(entry) || 0) - 1));
+      if (!watchers.size) { try { stopTick(); } catch (_) { tickId = null; } }
+      return true;
+    };
+    entry.cleanups.push(remove);
+    return () => { const i = entry.cleanups.indexOf(remove); if (i >= 0) entry.cleanups.splice(i, 1); return remove(); };
+  }
+
+  const clientOnly = () => { throw Error('Game facades are client-only'); };
+  const constants = {EEngineState, ELoadingScreenState, TRACE_FIELDS, TRACE_HOST_FIELDS, HOOKS_ADAPTED, HOOKS_PAUSE, HOOKS_BLOCKED, HOOKS_IMPOSSIBLE, WIDGET_PAIRS, PAUSE_POLL_FRAMES};
+
+  function serverFacade(requireActive) {
+    const deny = () => { requireActive(); clientOnly(); };
+    const fill = names => Object.freeze(Object.fromEntries(names.map(n => [n, deny])));
+    return Object.freeze({
+      side, capabilities, constants:Object.freeze(constants),
+      physics:Object.freeze({Trace:deny, FIELDS:TRACE_FIELDS, HOST_FIELDS:TRACE_HOST_FIELDS}),
+      gameengine:Object.freeze({EEngineState, GetEngineState:() => { requireActive(); return null; },
+        ...fill(['Get','IsEP1','IsFinal','GetGameInstance','GetEngineTime','GetSimTime','GetFrameNumber','GetDisplayResolution','Terminate','StartMainMenu'])}),
+      gamesystem:fill(['GetSystem','HasSystem','GetSystemByType','GetScriptableSystem','Define']),
+      saveHooks:Object.freeze({ELoadingScreenState, ADAPTED:HOOKS_ADAPTED, HOST:HOOKS_PAUSE, BLOCKED:HOOKS_BLOCKED, IMPOSSIBLE:HOOKS_IMPOSSIBLE, On:deny, IsSavingLocked:deny, IsGamePaused:deny}),
+      entity:fill(['Wrap','IsEntity']), ink:Object.freeze({PAIRS:WIDGET_PAIRS, Wrap:deny, FromController:deny}),
+      serialization:fill(['GetClassName','IsA','IsExactlyA','PostLoad','Clone'])
+    });
+  }
+
+  function forPlugin(entry, requireActive) {
+    if (!entry || !Array.isArray(entry.cleanups) || typeof requireActive !== 'function') throw Error('Invalid plugin entry');
+    if (!client) return serverFacade(requireActive);
+    const live = () => { requireActive(); if (stopped) throw Error('Game facades stopped'); };
+    const gate = () => { live(); requireStage(LOADED); }; // "Always wait until the world is loaded": DOC.natives
+    const alive = () => { if (stopped) return false; try { requireActive(); return true; } catch (_) { return false; } };
+    // Vanilla IScriptable.IsA / IsExactlyA / GetClassName (client-types IScriptable), generic native access: DOC.natives
+    const isA = (h, cls) => boolR(call(h, 'IsA', [cls], DOC.natives), 'IsA');
+    const kindOf = (h, classes, what) => {
+      if (!hostRef(h)) throw Error('Expected ' + what + ' handle');
+      if (!has(h, 'IsA') || !classes.some(c => isA(h, c))) throw Error('Not a ' + classes[0] + ' handle');
+      return h;
+    };
+
+    // ---- sdk.physics.Trace ----
+    const point = (v, what) => vec(v, ['x','y','z'], what);
+    function Trace(start, end, filter) {
+      gate();
+      const a = point(start, 'start'), b = point(end, 'end');
+      if (!filter || typeof filter !== 'object') throw Error('Expected trace filter');
+      if (filter.queryFilter !== undefined || filter.queryPreset !== undefined) throw Error('Trace query filters unavailable: not covered by this facade');
+      const byGroup = filter.collisionGroup !== undefined, byPreset = filter.collisionPreset !== undefined;
+      if (byGroup === byPreset) throw Error('Trace needs exactly one of collisionGroup or collisionPreset');
+      const name = cname(byGroup ? filter.collisionGroup : filter.collisionPreset, byGroup ? 'collision group' : 'collision preset');
+      const flags = ['staticOnly','dynamicOnly'].map(k => { const v = filter[k] ?? false; if (typeof v !== 'boolean') throw Error(k + ' must be boolean'); return v; });
+      if (flags[0] && flags[1]) throw Error('staticOnly and dynamicOnly are exclusive');
+      // new mp.game.Vector4(x, y, z, 1.0): https://docs.cyber.mp/guides/client/teleporting-player/
+      if (typeof game?.Vector4 !== 'function') { const e = Error('CyberMP API unavailable: Vector4'); e.docUrl = DOC.teleport; throw e; }
+      const v4 = p => new game.Vector4(p.x, p.y, p.z, 1.0);
+      // Vanilla ScriptGameInstance.GetSpatialQueriesSystem (client-types ScriptGameInstance), DOC.natives
+      const sqs = refR(call(sgi(), 'GetSpatialQueriesSystem', [], DOC.natives), 'GetSpatialQueriesSystem');
+      const method = byGroup ? 'SyncRaycastByCollisionGroup' : 'SyncRaycastByCollisionPreset';
+      // Vanilla gameSpatialQueriesSystem.SyncRaycastByCollisionGroup/Preset -> [Bool, physicsTraceResult] (client-types), DOC.natives
+      const r = call(sqs, method, [v4(a), v4(b), name, flags[0], flags[1]], DOC.natives);
+      if (!Array.isArray(r) || r.length < 2 || typeof r[0] !== 'boolean') bad(method);
+      if (!r[0]) return Object.freeze({hit:false, result:null, derivedDistance:null, source:method});
+      if (!hostRef(r[1])) bad(method);
+      const position = readVec(r[1].position, ['x','y','z'], method + '.position');
+      const normal = readVec(r[1].normal, ['x','y','z'], method + '.normal');
+      // client-types physicsTraceResult.material: string (CName); an absent field is null, any other shape fails closed.
+      const mat = r[1].material;
+      const material = mat === null || mat === undefined ? null : typeof mat === 'string' ? mat : bad(method + '.material');
+      const result = {};
+      for (const f of TRACE_FIELDS) result[f] = null;
+      Object.assign(result, {position, normal, material});
+      // Euclidean start->hit distance computed locally; TraceResult.distance stays null (not exposed by the host).
+      const derivedDistance = Math.hypot(position.x - a.x, position.y - a.y, position.z - a.z);
+      return Object.freeze({hit:true, result:Object.freeze(result), derivedDistance, source:method});
+    }
+
+    // ---- sdk.gameengine (read-only facade) and Terminate ----
+    // client-types declare EngineTime as an opaque class; the SDK EngineTime counts QueryPerformanceCounter ticks.
+    // A plain number could be ticks or seconds, so it is returned only as raw (seconds:null), never reinterpreted.
+    const seconds = raw => {
+      if (!hostRef(raw) || !has(game?.EngineTime, 'ToFloat')) return null;
+      // Vanilla static EngineTime.ToFloat(self) on the MpClasses entry (game: MpGame & MpGlobals & MpClasses, DOC.mpclient)
+      try { const s = call(game.EngineTime, 'ToFloat', [raw], DOC.mpclient); return typeof s === 'number' && Number.isFinite(s) ? s : null; }
+      catch (_) { return null; }
+    };
+    const time = name => {
+      gate();
+      // Vanilla ScriptGameInstance.GetEngineTime / GetSimTime (client-types ScriptGameInstance), DOC.natives
+      const raw = call(sgi(), name, [], DOC.natives);
+      if (!hostRef(raw) && !(typeof raw === 'number' && Number.isFinite(raw)) && !(typeof raw === 'bigint' && raw >= 0n)) bad(name);
+      return Object.freeze({raw, seconds:seconds(raw)});
+    };
+    const gameengine = {
+      EEngineState,
+      // Globals named as in NativeDB (client-types MpGlobals IsEP1/IsFinal/GetGameInstanceFromEngine): DOC.mpgame
+      IsEP1() { gate(); return boolR(call(game, 'IsEP1', [], DOC.mpgame), 'IsEP1'); },
+      IsFinal() { gate(); return boolR(call(game, 'IsFinal', [], DOC.mpgame), 'IsFinal'); },
+      GetGameInstance() { gate(); return refR(call(game, 'GetGameInstanceFromEngine', [], DOC.mpgame), 'GetGameInstanceFromEngine'); },
+      GetEngineTime: () => time('GetEngineTime'),
+      GetSimTime: () => time('GetSimTime'),
+      GetFrameNumber() {
+        gate();
+        // Vanilla ScriptGameInstance.GetFrameNumber (client-types ScriptGameInstance), DOC.natives
+        const r = call(sgi(), 'GetFrameNumber', [], DOC.natives);
+        if ((typeof r === 'number' && Number.isSafeInteger(r) && r >= 0) || (typeof r === 'bigint' && r >= 0n)) return r;
+        return bad('GetFrameNumber');
+      },
+      GetDisplayResolution() {
+        live();
+        // https://docs.cyber.mp/reference/client/api/global/mpgame/#getdisplayresolution -> [width, height]
+        const r = call(game, 'getDisplayResolution', [], DOC.resolution);
+        if (!Array.isArray(r) || r.length !== 2 || !r.every(x => Number.isSafeInteger(x) && x > 0)) bad('getDisplayResolution');
+        return Object.freeze({width:r[0], height:r[1]});
+      },
+      GetEngineState() { live(); return engineState(); },
+      // Snapshot: a field is null when its host read is unavailable or failed (each getter above throws instead).
+      Get() {
+        live();
+        const read = fn => { try { return fn(); } catch (_) { return null; } };
+        return Object.freeze({engineState:engineState(), terminating, isEP1:read(gameengine.IsEP1), isFinal:read(gameengine.IsFinal),
+          frameNumber:read(gameengine.GetFrameNumber), engineTime:read(gameengine.GetEngineTime), simTime:read(gameengine.GetSimTime),
+          displayResolution:read(gameengine.GetDisplayResolution)});
+      },
+      Terminate(exitStatus) {
+        live();
+        if (!allowTerminate) throw Error('Terminate disabled: runtime opt-in allowTerminate is off');
+        // ExitGame takes no argument: an exit status would be dropped, so it is refused (sdk.gameengine.Terminate.ExitStatus).
+        if (exitStatus !== undefined) throw Error('Terminate exit status unavailable: ExitGame takes none');
+        if (terminating) throw Error('Terminate already requested');
+        gate();
+        // Vanilla inkISystemRequestsHandler.ExitGame (client-types), generic native access: DOC.natives
+        call(requests(), 'ExitGame', [], DOC.natives);
+        terminating = true;
+      },
+      StartMainMenu() {
+        gate();
+        // CyberMP extension: https://docs.cyber.mp/reference/client/api/natives/extended__inkisystemrequestshandler/
+        call(requests(), 'StartMainMenu', [], DOC.requests);
+      }
+    };
+
+    // ---- sdk.gamesystem.Interfaces (parts 1-2; part 3 blocked) ----
+    const notSystems = new Set(['ScriptGameInstance','TweakDB']);
+    const modGetter = name => { if (MOD_GETTERS.has(name)) throw Error('Mod-provided getter refused (not documented by CyberMP): ScriptGameInstance.Get' + name); };
+    const sysOnly = (v, what) => {
+      if (v === null || typeof v !== 'object' || !has(v, 'IsA') || !isA(v, 'gameIGameSystem')) throw Error('Not a game system instance: ' + what);
+      return v;
+    };
+    const gamesystem = {
+      GetSystem(name) {
+        gate(); className(name); modGetter(name);
+        // ScriptGameInstance.Get<Name>(): https://docs.cyber.mp/reference/client/working-with-game-natives/
+        const r = optRef(call(sgi(), 'Get' + name, [], DOC.natives), 'Get' + name);
+        // Non-system getters (GetPlaythroughTime, GetEntityList...) are refused: use sdk.natives for them. Mod getters
+        // (MOD_GETTERS) are refused there too (src/game-natives.js).
+        return r === null ? null : sysOnly(r, name);
+      },
+      HasSystem(name) { gate(); className(name); modGetter(name); return has(sgi(), 'Get' + name); },
+      GetSystemByType(typeName) {
+        gate(); className(typeName);
+        if (notSystems.has(typeName)) throw Error('Not a game system type: ' + typeName);
+        if (MOD_SYSTEM_TYPES.has(typeName)) throw Error('Mod-provided MpClasses entry refused (not documented by CyberMP): ' + typeName);
+        // mp.game.<SystemType> instance entries of MpClasses (game: MpGame & MpGlobals & MpClasses): DOC.mpclient
+        return sysOnly(game[typeName], typeName);
+      },
+      GetScriptableSystem(name) {
+        gate(); className(name, true);
+        // Vanilla ScriptGameInstance.GetScriptableSystemsContainer (client-types ScriptGameInstance), DOC.natives
+        const c = refR(call(sgi(), 'GetScriptableSystemsContainer', [], DOC.natives), 'GetScriptableSystemsContainer');
+        // gameScriptableSystemsContainer.Get(systemName): client-types precomputed/game.d.ts (DOC.types)
+        return optRef(call(c, 'Get', [name], DOC.types), 'ScriptableSystemsContainer.Get');
+      },
+      Define() { live(); throw Error('Plugin-defined game systems unavailable: needs an undocumented .redscripts ScriptableSystem stub'); }
+    };
+
+    // ---- sdk.natives.IGameSystem.SaveHooks (streaming adapted, pause host-gated) ----
+    const saveHooks = {
+      ELoadingScreenState, ADAPTED:HOOKS_ADAPTED, HOST:HOOKS_PAUSE, BLOCKED:HOOKS_BLOCKED, IMPOSSIBLE:HOOKS_IMPOSSIBLE,
+      On(hook, fn) {
+        live();
+        if (HOOKS_BLOCKED.includes(hook)) throw Error('IGameSystem.' + hook + ' unavailable: CyberMP documents no save/restore event');
+        if (HOOKS_IMPOSSIBLE.includes(hook)) throw Error('IGameSystem.' + hook + ' unavailable: the engine save stream is not reachable');
+        if (hook === 'IsSavingLocked') throw Error('IsSavingLocked is a query: use saveHooks.IsSavingLocked()');
+        if (!HOOKS_ADAPTED.includes(hook) && !HOOKS_PAUSE.includes(hook)) throw Error('Unknown IGameSystem hook: ' + hook);
+        return addWatcher(entry, alive, hook, syncFn(fn, 'SaveHooks.' + hook));
+      },
+      IsSavingLocked() {
+        gate();
+        // Vanilla static ScriptGameInstance.IsSavingLocked() -> [Bool, gameSaveLock[]] (client-types), DOC.natives
+        const r = call(sgi(), 'IsSavingLocked', [], DOC.natives);
+        if (!Array.isArray(r) || r.length < 2 || typeof r[0] !== 'boolean' || !Array.isArray(r[1])) bad('IsSavingLocked');
+        return Object.freeze({locked:r[0], lockCount:r[1].length});
+      },
+      IsGamePaused() {
+        gate();
+        // Vanilla inkISystemRequestsHandler.IsGamePaused (client-types), generic native access: DOC.natives
+        return boolR(call(requests(), 'IsGamePaused', [], DOC.natives), 'IsGamePaused');
+      }
+    };
+
+    // ---- sdk.entity.Entity ----
+    const tagList = tags => {
+      if (!Array.isArray(tags) || !tags.length || tags.length > 64) throw Error('Expected visual tag array');
+      return tags.map(t => cname(t, 'visual tag'));
+    };
+    function wrapEntity(h) {
+      gate(); kindOf(h, ['entEntity'], 'entity');
+      // Instance methods on host objects (e.g. player.GetEntityID()): https://docs.cyber.mp/reference/client/working-with-game-natives/
+      const m = (name, args, check, doc = DOC.natives) => { gate(); const r = call(h, name, args, doc); return check ? check(r, name) : r; };
+      return Object.freeze({
+        Unwrap() { live(); return h; },
+        GetEntityID: () => m('GetEntityID', [], (r, n) => r === null || r === undefined ? bad(n) : r),
+        GetCurrentAppearanceName: () => m('GetCurrentAppearanceName', [], strR),
+        GetWorldTransform: () => m('GetWorldTransform', [], refR),
+        IsAttached: () => m('IsAttached', [], boolR),
+        MatchVisualTag(tag) { cname(tag, 'visual tag'); return m('MatchVisualTag', [tag], boolR); },
+        MatchVisualTags(tags) { const list = tagList(tags); return m('MatchVisualTags', [list], boolR); },
+        // player.QueueEvent(new mp.game.ForceCloseHubMenuEvent()): https://docs.cyber.mp/guides/client/teleporting-player/
+        QueueEvent(evt) { gate(); kindOf(evt, ['redEvent'], 'event'); m('QueueEvent', [evt]); },
+        // CyberMP extensions of entEntity: https://docs.cyber.mp/reference/client/api/natives/extended__ententity/
+        GetMorphWeights: () => m('GetMorphWeights', [], (r, n) => Array.isArray(r) ? r : bad(n), DOC.entity),
+        ReassembleWithComponents(list) {
+          live();
+          if (!Array.isArray(list) || list.length > 256 || list.some(c => !hostRef(c))) throw Error('Expected component handles');
+          m('ReassembleWithComponents', [list], null, DOC.entity);
+        },
+        TeleportPed(position, rotation) {
+          live();
+          const args = [point(position, 'position')];
+          if (rotation !== undefined) args.push(vec(rotation, ['pitch','roll','yaw'], 'rotation'));
+          m('TeleportPed', args, null, DOC.entity);
+        }
+      });
+    }
+    const entity = {
+      Wrap: wrapEntity,
+      IsEntity(h) { gate(); return hostRef(h) && has(h, 'IsA') && isA(h, 'entEntity'); }
+    };
+
+    // ---- sdk.ink.Widgets ----
+    const inValue = (kind, v, what) => {
+      if (kind === 's') return cname(v, what);
+      if (kind === 'n') return num(v, what);
+      if (kind === 'b') { if (typeof v !== 'boolean') throw Error('Invalid ' + what); return v; }
+      if (kind === 'e') { if (!Number.isInteger(v) || v < 0 || v > 255) throw Error('Invalid ' + what); return v; }
+      return vec(v, VKEYS[kind], what); // Bridge rule 1: vectors pass as objects (DOC.natives)
+    };
+    const outValue = (kind, r, what) => {
+      if (kind === 's') return strR(r, what);
+      if (kind === 'n') return typeof r === 'number' && Number.isFinite(r) ? r : bad(what);
+      if (kind === 'b') return boolR(r, what);
+      if (kind === 'e') return Number.isInteger(r) ? r : bad(what);
+      return readVec(r, VKEYS[kind], what);
+    };
+    function wrapWidget(w) {
+      if (w === null || w === undefined) return null;
+      kindOf(w, ['inkWidget'], 'widget');
+      // Vanilla inkWidget / inkCompoundWidget methods (client-types), generic native access: DOC.natives
+      const m = (name, args, check) => { gate(); const r = call(w, name, args, DOC.natives); return check ? check(r, name) : r; };
+      const out = {Unwrap() { live(); return w; }};
+      for (const [k, kind] of Object.entries(WIDGET_PAIRS)) {
+        const g = getterOf(k);
+        out[g] = () => m(g, [], (r, n) => outValue(kind, r, n));
+        out['Set' + k] = v => { live(); m('Set' + k, [inValue(kind, v, k)]); };
+      }
+      out.GetParentWidget = () => wrapWidget(m('GetParentWidget', [], optRef));
+      if (isA(w, 'inkCompoundWidget')) {
+        out.GetNumChildren = () => m('GetNumChildren', [], (r, n) => Number.isSafeInteger(r) && r >= 0 ? r : bad(n));
+        out.GetWidgetByIndex = i => { live(); if (!Number.isSafeInteger(i) || i < 0) throw Error('Invalid widget index'); return wrapWidget(m('GetWidgetByIndex', [i], optRef)); };
+        out.GetWidgetByPath = path => { live(); return wrapWidget(m('GetWidgetByPathName', [cname(path, 'widget path')], optRef)); };
+      }
+      return Object.freeze(out);
+    }
+    const ink = {
+      PAIRS: WIDGET_PAIRS,
+      Wrap(w) { gate(); if (w === null || w === undefined) throw Error('Expected widget handle'); return wrapWidget(w); },
+      // `self` of an observe/override callback (https://docs.cyber.mp/guides/client/observes/): game or logic controller.
+      FromController(self) {
+        gate(); kindOf(self, ['inkIWidgetController','inkWidgetLogicController'], 'controller');
+        // Vanilla inkIWidgetController / inkWidgetLogicController GetRootWidget, GetRootCompoundWidget, GetWidget (client-types), DOC.natives
+        const m = (name, args) => { gate(); return optRef(call(self, name, args, DOC.natives), name); };
+        return Object.freeze({
+          Unwrap() { live(); return self; },
+          GetRootWidget: () => wrapWidget(m('GetRootWidget', [])),
+          GetRootCompoundWidget: () => wrapWidget(m('GetRootCompoundWidget', [])),
+          GetWidget(path) { live(); return wrapWidget(m('GetWidget', [cname(path, 'widget path')])); }
+        });
+      }
+    };
+
+    // ---- sdk.serialization.ISerializable (live handles; PostLoad/Clone blocked) ----
+    const scriptable = h => { if (!hostRef(h) || !has(h, 'GetClassName')) throw Error('Expected IScriptable handle'); return h; };
+    const serialization = {
+      GetClassName(h) {
+        gate(); scriptable(h);
+        // Vanilla IScriptable.GetClassName (client-types IScriptable), DOC.natives
+        const r = call(h, 'GetClassName', [], DOC.natives);
+        return typeof r === 'string' && r.length ? r : bad('GetClassName');
+      },
+      IsA(h, cls) { gate(); scriptable(h); return isA(h, className(cls)); },
+      // Vanilla IScriptable.IsExactlyA (client-types IScriptable), DOC.natives
+      IsExactlyA(h, cls) { gate(); scriptable(h); return boolR(call(h, 'IsExactlyA', [className(cls)], DOC.natives), 'IsExactlyA'); },
+      PostLoad() { live(); throw Error('ISerializable.PostLoad unavailable: no documented host API'); },
+      Clone() { live(); throw Error('ISerializable.Clone unavailable: no documented host API'); }
+    };
+
+    return Object.freeze({
+      side, capabilities, constants:Object.freeze(constants),
+      physics:Object.freeze({Trace, FIELDS:TRACE_FIELDS, HOST_FIELDS:TRACE_HOST_FIELDS}),
+      gameengine:Object.freeze(gameengine),
+      gamesystem:Object.freeze(gamesystem),
+      saveHooks:Object.freeze(saveHooks),
+      entity:Object.freeze(entity),
+      ink:Object.freeze(ink),
+      serialization:Object.freeze(serialization)
+    });
+  }
+
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    watchers.clear();
+    try { stopTick(); } catch (_) { tickId = null; }
+  }
+
+  return Object.freeze({
+    forPlugin, capabilities, stop, constants:Object.freeze(constants),
+    diagnostics: () => ({capabilities:{...capabilities}, engineState:engineState(), terminating, watchers:watchers.size, ticking:tickId !== null,
+      pause:{...pause, status:pause.status === 'idle' && !capabilities.pauseEvents ? 'unavailable' : pause.status}, stream:{...stream}})
+  });
+}
+
 // Source-level adaptation of the RED4ext v1 plugin lifecycle. Not its binary ABI.
 const RED4extMP = (() => {
   const EMainReason = Object.freeze({Load:0, Unload:1});
   const API_VERSION = 1;
-  const VERSION = "0.2.0";
+  const VERSION = "0.3.1";
   const EGameStateType = Object.freeze({BaseInitialization:0,Initialization:1,Running:2,Shutdown:3});
   const stateNames = Object.keys(EGameStateType);
   // Value-only version helpers; no dependency on executable metadata or process memory.
@@ -7358,9 +9158,14 @@ const RED4extMP = (() => {
   const getValues = () => sdkValues ??= createSdkValues(versions);
   const asyncKinds = ['AsyncFunction','GeneratorFunction','AsyncGeneratorFunction'];
   function createRuntime({side, mp, log=console, plugins=[], assets=[], bridge=null, ecsFactory=null, channelStore=null,
-    loaderConfig=null, isolatePlugins=false, sinks=null, faults=null, streams=null}) {
+    loaderConfig=null, isolatePlugins=false, sinks=null, faults=null, streams=null, mpClassesCatalog=null, allowTerminate=false,
+    gameVersionProbes=null}) {
     const callbacks = new Map(), stagesSeen = new Set();
     if(!["client","server"].includes(side))throw Error("Invalid runtime side");
+    if(typeof allowTerminate!=="boolean")throw Error("allowTerminate must be boolean");
+    // Embedder option (the packaged resource does not set it): game version probe chains replacing the default
+    // inkMenuScenario probe ([] disables it), see src/game-natives.js.
+    if(gameVersionProbes!==null&&!Array.isArray(gameVersionProbes))throw Error("gameVersionProbes must be an array or null");
     let stopped = false, started = false, lastStage = -1;
     const openStates = new Set(), shutdownStates = [], pendingLifecycle = [];
     let deliveringLifecycle = false;
@@ -7373,6 +9178,9 @@ const RED4extMP = (() => {
     const hashing = typeof RED4extMPHashing !== "undefined" ? RED4extMPHashing : null;
     const containers = typeof RED4extMPContainers !== "undefined" ? RED4extMPContainers : null;
     const nativeEnums = typeof RED4extMPNativeEnums !== "undefined" ? RED4extMPNativeEnums : null;
+    // Opt-in at build time (RED4EXT_MP_NATIVE_CLASSES=1, tools/build.cjs): engine class metadata, never instances.
+    const nativeClasses = typeof RED4extMPNativeClasses !== "undefined" ? RED4extMPNativeClasses : null;
+    const scriptModel = typeof RED4extMPScriptModel !== "undefined" ? RED4extMPScriptModel : null;
     const values = getValues();
     const errors=[];
     const journal = faults ?? (typeof createFaultJournal === "function" ? createFaultJournal({side, sink:{log(){}}}) : null);
@@ -7391,33 +9199,76 @@ const RED4extMP = (() => {
       if(!client)throw Error("Game natives are client-only");
       if(!allowed.some(s=>stagesSeen.has(s)))throw Error("Game stage not ready");
     };
-    const rttiRegistry = typeof createRttiRegistry === "function" ? createRttiRegistry({hashing, engineEnums:nativeEnums}) : null;
+    const rttiRegistry = typeof createRttiRegistry === "function" ? createRttiRegistry({hashing, engineEnums:nativeEnums, engineClasses:nativeClasses}) : null;
+    const layouts = typeof createEngineLayouts === "function" ? createEngineLayouts({hashing, side, mp, requireStage:stageReady}) : null;
     const natives = typeof createGameNatives === "function"
-      ? createGameNatives({side, mp, report, requireStage:stageReady, hashing, values, rtti:rttiRegistry?.system ?? null}) : null;
+      ? createGameNatives({side, mp, report, requireStage:stageReady, hashing, values, rtti:rttiRegistry?.system ?? null, flatValues:layouts?.FlatValues ?? null, versionProbes:gameVersionProbes}) : null;
+    // MpClasses (src/natives-classes.js): the catalog is an opt-in build artifact (npm run gen:mpclasses). Its flags are
+    // copied only after preload() validated it; a rejected catalog leaves them false and every call throws.
+    const classes = typeof createNativesClasses === "function"
+      ? createNativesClasses({side, mp, requireStage:stageReady, catalog:client ? mpClassesCatalog : null}) : null;
+    let classCatalogReady = false;
+    if (classes && client && mpClassesCatalog !== null && mpClassesCatalog !== undefined) {
+      try { classes.preload(); classCatalogReady = true; }
+      catch (e) { (log.warn||log.log).call(log, "[RED4ext-MP] MpClasses catalog rejected: " + String(e && e.message || e).slice(0, 300)); }
+    }
+    const facades = typeof createGameFacades === "function"
+      ? createGameFacades({side, mp, report, requireStage:stageReady, allowTerminate}) : null;
+    // Client only (tools/build.cjs SIDE_FIRST.client): every depot call throws on the server.
+    const depot = client && typeof createResourceDepot === "function" ? createResourceDepot({side, mp, hashing, assets}) : null;
     const scriptRegistry = typeof createScriptRegistry === "function"
       ? createScriptRegistry({assets, report, logWarn:m=>(log.warn||log.log).call(log,m)}) : null;
     const nat = natives?.capabilities ?? {};
+    const fac = facades?.capabilities ?? {}, cls = classes?.capabilities ?? {};
     // Server timers: setTimeout chains, https://docs.cyber.mp/guides/recipes/hotreload/
     const serverTimers = !client && typeof setTimeout === "function" && typeof clearTimeout === "function";
     // Client ticks: https://docs.cyber.mp/reference/client/api/global/mpclient/#settick and #cleartick
     const clientTicks = client && has(mp,"setTick") && has(mp,"clearTick");
     const serverStates = !client && typeof createGameStateSystem === "function"
       ? createGameStateSystem({side:"server", report, deliver:fn=>deliverLifecycle(fn), values:EGameStateType}) : null;
-    const capabilities=Object.freeze({binaryAbi:false,addressHooks:false,engineTypeRegistration:false,compiledAssets:true,
-      namedHooks:client&&["observeBefore","observeAfter","override"].every(n=>has(game,n)),
-      nativeTypes:client&&["getSingleton","toVariant","fromVariant"].every(n=>has(game,n)),
-      gameLifecycle:client&&stages.every(n=>has(game,n)),runningTicks:clientTicks,
-      tweakDB:client&&["getFlat","getRecord","getRecords","query","setFlat","setFlats","setFlatNoUpdate","updateRecord","createRecord"].every(n=>has(game?.TweakDB,n)),
+    // Flags derived from the host are accessors (live(...)): they read the host each time they are read. CyberMP binds
+    // mp.game.TweakDB at onTweak and the game classes and globals at onInit (https://docs.cyber.mp/guides/client/lifecycle/),
+    // after this object is created, also when the resource restarts in a loaded world. Measured on a real client (game
+    // 2.5): values computed here once stayed false for scriptGameInstance, tweakDB, pauseEvents, engineFacade,
+    // gameSystemFacade, savingLock and physicsTrace although the calls worked after the world loaded. A flag is false
+    // before its stage and true afterwards; CAPABILITY_STAGE below tells the loader which stage decides a requirement.
+    const live=get=>({live:get});
+    const ticksNow=()=>client&&has(mp,"setTick")&&has(mp,"clearTick");
+    const capabilitySpec={binaryAbi:false,addressHooks:false,engineTypeRegistration:false,compiledAssets:true,
+      namedHooks:live(()=>client&&["observeBefore","observeAfter","override"].every(n=>has(game,n))),
+      nativeTypes:live(()=>client&&["getSingleton","toVariant","fromVariant"].every(n=>has(game,n))),
+      gameLifecycle:live(()=>client&&stages.every(n=>has(game,n))),runningTicks:live(ticksNow),
+      tweakDB:live(()=>client&&["getFlat","getRecord","getRecords","query","setFlat","setFlats","setFlatNoUpdate","updateRecord","createRecord"].every(n=>has(game?.TweakDB,n))),
       rpc:!!bridge,services:true,localRTTI:true,typedValues:true,typedEvents:true,stateReplication:!!bridge,persistentState:!client&&!!bridge&&has(channelStore,"read")&&has(channelStore,"write"),entityComponents:!!ecs,
-      entityBridge:client?["Player","Vehicle","Ped","Object"].every(k=>has(mp.network,"get"+k+"GameId")&&has(mp.network,"get"+k+"Id")):["players","vehicles","peds","objects"].every(k=>has(mp[k],"exists")&&has(mp[k],"at")),
-      gameCalls:nat.gameCalls===true,scriptGameInstance:nat.scriptGameInstance===true,variants:nat.variants===true,
-      nativeFunctionBinding:nat.nativeFunctionBinding===true,systemUpdate:nat.systemUpdate===true,launchParameters:nat.launchParameters===true,
+      entityBridge:live(()=>client?["Player","Vehicle","Ped","Object"].every(k=>has(mp.network,"get"+k+"GameId")&&has(mp.network,"get"+k+"Id")):["players","vehicles","peds","objects"].every(k=>has(mp[k],"exists")&&has(mp[k],"at"))),
+      gameCalls:live(()=>nat.gameCalls===true),scriptGameInstance:live(()=>nat.scriptGameInstance===true),variants:live(()=>nat.variants===true),
+      nativeFunctionBinding:live(()=>nat.nativeFunctionBinding===true),systemUpdate:live(()=>nat.systemUpdate===true),launchParameters:live(()=>nat.launchParameters===true),
       // The game version is known only after onGameLoaded; see diagnostics().gameVersion.
       gameVersion:false,
       hashing:!!hashing,bigint:hashing?.capabilities?.bigint===true,sdkValues:true,containers:!!containers,
       weakRefs:containers?.capabilities?.weakRefs===true,nativeEnums:!!nativeEnums,rttiSystem:!!rttiRegistry,
-      jobs:!!containers&&(clientTicks||serverTimers),serverTicks:serverTimers,serverGameStates:!!serverStates&&serverTimers,
-      fileLogs:!client&&sinks?.counts?.().fileOutput===true,fileStreams:!client&&!!containers&&!!streams});
+      jobs:live(()=>!!containers&&(ticksNow()||serverTimers)),serverTicks:serverTimers,serverGameStates:!!serverStates&&serverTimers,
+      fileLogs:!client&&sinks?.counts?.().fileOutput===true,fileStreams:!client&&!!containers&&!!streams,
+      // v0.3.0 modules (false when the module is not bundled or the host function is missing).
+      nativeClasses:!!nativeClasses,engineLayouts:!!layouts,localizedText:layouts?.capabilities?.localizedText===true,
+      scriptReport:!!scriptModel,archiveIndex:depot?.capabilities?.indexFile===true,
+      classCatalog:live(()=>classCatalogReady&&cls.classCatalog===true),staticCalls:live(()=>classCatalogReady&&cls.staticCalls===true),
+      constructors:live(()=>classCatalogReady&&cls.constructors===true),scriptStack:live(()=>!!classes&&nat.gameCalls===true),
+      physicsTrace:live(()=>fac.trace===true),engineFacade:live(()=>fac.engineGlobals===true),engineTerminate:live(()=>fac.terminate===true),
+      gameSystemFacade:live(()=>fac.gameSystems===true),pauseEvents:live(()=>fac.pauseEvents===true),streamingWorldLoaded:live(()=>fac.streamingWorldLoaded===true),
+      savingLock:live(()=>fac.savingLock===true),entityFacade:live(()=>fac.entities===true),inkWidgets:live(()=>fac.widgets===true)};
+    const capabilities={};
+    for(const [name,value] of Object.entries(capabilitySpec)){
+      if(value!==null&&typeof value==="object"&&typeof value.live==="function")Object.defineProperty(capabilities,name,{enumerable:true,get:value.live});
+      else capabilities[name]=value;
+    }
+    Object.freeze(capabilities);
+    // The stage that binds what a capability needs: TweakDB at onTweak, game classes and globals at onInit. Until that
+    // stage was dispatched a false flag is undecided, so a plugin requiring it is loaded and checked again at the stage
+    // (plugin-loader.js deferCapabilityCheck). null: decided now (server, not stage-bound, or the stage already passed).
+    const CAPABILITY_STAGE={tweakDB:"onTweak",scriptGameInstance:"onInit",physicsTrace:"onInit",engineFacade:"onInit",
+      engineTerminate:"onInit",gameSystemFacade:"onInit",pauseEvents:"onInit",savingLock:"onInit"};
+    const capabilityStage=name=>client&&own(CAPABILITY_STAGE,name)&&!stagesSeen.has(CAPABILITY_STAGE[name])?CAPABILITY_STAGE[name]:null;
     const valueRegistry=makeValueRegistry();
     const pluginState=makePluginState({side,bridge,report,channelStore});
     const namedHooks = client ? createNamedHookRegistry(game, report) : null;
@@ -7429,7 +9280,7 @@ const RED4extMP = (() => {
     const loaderLog = sinks
       ? Object.fromEntries(["debug","info","warn","error","log"].map(l=>[l,m=>sinks.loader.log(l==="log"?"info":l,strip(m))]))
       : isolatePlugins ? log : Object.freeze({debug(){},info(){},warn(){},error(){},log(){}});
-    const loader = createPluginLoader({side, values, log:loaderLog, report, config:loaderConfig, capabilities,
+    const loader = createPluginLoader({side, values, log:loaderLog, report, config:loaderConfig, capabilities, capabilityStage,
       runtimeCheck: client && natives ? rt => natives.gameVersion.evaluate(rt) : null,
       validPluginId, parseVersion, compareSem, mpVersion:VERSION, isStopped:()=>stopped});
     const registration = loader.register(Array.from(plugins));
@@ -7645,7 +9496,17 @@ const RED4extMP = (() => {
       const installOverride = client && namedHooks && has(game,"override")
         ? (_owner, cls, method, callback) => { const token = hook("override", cls, method, callback); return () => release(token); }
         : undefined;
-      const gameNatives = natives ? natives.forPlugin(entry, requireActive, {onStage:queueStage, installOverride}) : null;
+      const baseNatives = natives ? natives.forPlugin(entry, requireActive, {onStage:queueStage, installOverride}) : null;
+      // ExecuteStaticFunction/GetClass/New and the limited CStack come from src/natives-classes.js (MpClasses catalog).
+      const classApi = classes ? classes.forPlugin(entry, requireActive, {natives:baseNatives}) : null;
+      const gameNatives = baseNatives && classApi ? Object.freeze({...baseNatives, ExecuteStaticFunction:classApi.ExecuteStaticFunction,
+        GetClass:classApi.GetClass, New:classApi.New, classCapabilities:classApi.capabilities}) : baseNatives;
+      const scriptModelApi = scriptModel ? scriptModel.forPlugin(requireActive) : null;
+      const scripting = classApi || scriptModelApi ? Object.freeze({Stack:classApi ? classApi.Stack : null,
+        ScriptReport:scriptModelApi ? scriptModelApi.ScriptReport : null, Scripted:scriptModelApi ? scriptModelApi.Scripted : null}) : null;
+      const gameFacades = facades ? facades.forPlugin(entry, requireActive) : null;
+      const engineLayouts = layouts ? layouts.forPlugin(entry, requireActive) : null;
+      const resourceDepot = depot ? depot.forPlugin(entry, requireActive) : null;
       const rttiSystem = rttiRegistry ? rttiRegistry.forPlugin(entry, requireActive, {report}) : null;
       const legacyHooking=Object.freeze({
         Attach:attach,
@@ -7726,6 +9587,7 @@ const RED4extMP = (() => {
             TweakDB:Object.freeze(tweak)
           }),
           hashing:sdkHashing, values, containers:sdkContainers, jobs, rttiSystem, natives:gameNatives, nativeEnums,
+          nativeClasses, scripting, facades:gameFacades, engineLayouts, resourceDepot,
           get fileStreams(){return getFileStreams();},
           onDispose:fn=>{requireActive();if(typeof fn!=="function")throw Error("Invalid cleanup");entry.cleanups.push(fn);}
         }
@@ -7840,6 +9702,14 @@ const RED4extMP = (() => {
       try { loader.deferRuntimeCheck(rt => natives.gameVersion.evaluate(rt)); }
       catch (error) { log.error("[RED4ext-MP] runtime check failed: " + String(error).slice(0, 300)); }
     }
+    // A plugin that requires a capability the host binds at a stage (CAPABILITY_STAGE) was loaded with the requirement
+    // pending. It is decided here, once the stage was dispatched and before the stage callbacks run: a plugin whose
+    // capability is still missing is unloaded and listed as incompatible, like a late runtime mismatch.
+    function checkStageCapabilities(index) {
+      if (!client) return;
+      try { loader.deferCapabilityCheck(stages.slice(0, index + 1)); }
+      catch (error) { log.error("[RED4ext-MP] capability check failed: " + String(error).slice(0, 300)); }
+    }
     function sessionEvent(name) { if (journal) { try { journal.sessionEvent(name); } catch (_) {} } }
     function dispatch(name) {
       const index = stages.indexOf(name);
@@ -7852,6 +9722,7 @@ const RED4extMP = (() => {
         lastStage = index;
         stagesSeen.add(name);
         sessionEvent(name);
+        checkStageCapabilities(index);
         if (name === 'onGameLoaded') checkGameRuntime();
         const list = callbacks.get(name) || [];
         callbacks.delete(name);
@@ -7878,6 +9749,8 @@ const RED4extMP = (() => {
       loader.unloadAll();
       namedHooks?.clear();
       natives?.stop();
+      classes?.stop();
+      facades?.stop();
       callbacks.clear();services.clear();pluginState.stop();valueRegistry.clear();ecs?.stop();rttiRegistry?.clear();
     }
     function start(){
@@ -7919,7 +9792,8 @@ const RED4extMP = (() => {
       config:loaderConfig&&typeof createLoaderConfig==="function"?(()=>{try{return [...createLoaderConfig().describe(loaderConfig)];}catch(_){return null;}})():null,
       gameVersion:natives?natives.diagnostics():null,runtimeInfo:runtimeInfo(),
       gameStates:serverStates?serverStates.counts():null,scripts:scriptRegistry?scriptRegistry.Snapshot():null,
-      rttiSystem:rttiRegistry?rttiRegistry.counts():null,logs:sinks?sinks.counts():null}),
+      rttiSystem:rttiRegistry?rttiRegistry.counts():null,logs:sinks?sinks.counts():null,
+      mpClasses:classes?classes.catalogInfo():null,facades:facades?facades.diagnostics():null}),
       list:()=>order.filter(isActive).map(e=>({...e.info})),get stopped(){return stopped;}});
   }
   return Object.freeze({createRuntime,EMainReason,EGameStateType,API_VERSION,VERSION,versions});
@@ -7930,9 +9804,17 @@ const RED4extMPBridge = (() => {
  const REQUEST="red4extmp:v1:request", RESPONSE="red4extmp:v1:response";
  const CLIENT_REQUEST="red4extmp:v1:client-request", CLIENT_RESPONSE="red4extmp:v1:client-response";
  const VERSION=1, MAX=64;
+ // Client -> server requests: RATE per RATE_WINDOW ms for each player. A valid request over the limit is refused with an
+ // explicit reply (code RATE_LIMITED, retryAfterMs = time left in the player's window) and its handler does not run, so
+ // the caller need not wait for its timeout. At most RATE_REFUSALS such replies per window: a flood past that is dropped
+ // unanswered, which bounds what a client can make the server send.
+ const RATE=5, RATE_WINDOW=1000, RATE_REFUSALS=MAX, RATE_LIMITED="rate_limited";
  const validId=x=>typeof x==="string"&&/^[a-zA-Z0-9:_-]{1,64}$/.test(x);
  const valid=x=>x&&x.version===VERSION&&validId(x.id)&&validId(x.method);
  const reply=(id,ok,data)=>({version:VERSION,id,ok,...(ok?{data}:{error:String(data).slice(0,200)})});
+ const refusal=(id,ms)=>({...reply(id,false,"Rate limited"),code:RATE_LIMITED,retryAfterMs:ms});
+ // What the client hands to the caller for a refusal. A missing or malformed delay becomes the whole window.
+ const rateLimited=ms=>Object.assign(Error("Server rate limited"),{code:RATE_LIMITED,retryAfterMs:Number.isInteger(ms)&&ms>=1&&ms<=RATE_WINDOW?ms:RATE_WINDOW});
  // Limit depth, node count, string/collection lengths and reject executable or non-JSON values.
  function safePayload(value){
    let nodes=0,chars=0;
@@ -7968,13 +9850,21 @@ const RED4extMPBridge = (() => {
  }
  function createServer(mp,runtime,{now=Date.now,timeout=5000}={}) {
    const rates=new Map(),pending=new Map(),inflight=new Map(),router=makeRouter(true);let seq=0,closed=false;
-   const rate=player=>{
-     const key=player.id,t=now();let r=rates.get(key);
-     if(!r||t-r.start>=1000){r={start:t,count:0};rates.set(key,r);}
-     return ++r.count<=5;
+   // The player's current window. A clock that moved backwards starts a new one instead of holding the old one open.
+   const windowOf=(player,t)=>{
+     let r=rates.get(player.id);
+     if(!r||t-r.start>=RATE_WINDOW||t<r.start){r={start:t,count:0,refused:0};rates.set(player.id,r);}
+     return r;
    };
    mp.events.onClient(REQUEST,(player,req)=>{
-     if(closed||!player||!rate(player)||!valid(req))return;
+     if(closed||!player)return;
+     const t=now(),w=windowOf(player,t);
+     if(++w.count>RATE){
+       // Over the limit nothing runs. An invalid request has no usable id, so only a valid one can be answered.
+       if(valid(req)&&w.refused<RATE_REFUSALS){w.refused++;try{player.emit(RESPONSE,refusal(req.id,Math.max(1,Math.ceil(RATE_WINDOW-(t-w.start)))));}catch(_){}}
+       return;
+     }
+     if(!valid(req))return;
      if(req.method==="status"){player.emit(RESPONSE,reply(req.id,true,{version:VERSION,plugins:runtime.list().map(p=>({id:p.id,version:p.version}))}));return;}
      const key=player.id+":"+req.id;
      if(inflight.size>=MAX||inflight.has(key)){player.emit(RESPONSE,reply(req.id,false,"Bridge busy"));return;}
@@ -8021,7 +9911,8 @@ const RED4extMPBridge = (() => {
      if(closed||!msg||msg.version!==VERSION||!validId(msg.id))return;
      const p=pending.get(msg.id);if(!p)return;
      pending.delete(msg.id);clearTimeout(p.timer);
-     if(msg.ok===true&&safePayload(msg.data))p.resolve(msg.data);else p.reject(Error("Server request failed"));
+     if(msg.ok===true&&safePayload(msg.data))p.resolve(msg.data);
+     else p.reject(msg.ok===false&&msg.code===RATE_LIMITED?rateLimited(msg.retryAfterMs):Error("Server request failed"));
    });
    function call(method,payload=null){
      if(closed||pending.size>=MAX||!validId(method)||!safePayload(payload))return Promise.reject(Error("Bridge unavailable or invalid request"));
@@ -8034,12 +9925,12 @@ const RED4extMPBridge = (() => {
    }
    return {call,status:()=>call("status"),register:router.register,stop(){closed=true;for(const p of pending.values()){clearTimeout(p.timer);p.reject(Error("Bridge stopped"));}pending.clear();inflight.clear();router.clear();}};
  }
- return {createServer,createClient,safePayload,REQUEST,RESPONSE,CLIENT_REQUEST,CLIENT_RESPONSE};
+ return {createServer,createClient,safePayload,REQUEST,RESPONSE,CLIENT_REQUEST,CLIENT_RESPONSE,RATE,RATE_WINDOW,RATE_REFUSALS,RATE_LIMITED};
 })();
 
 // Register ported client plugins here. Native calls stay on the game client.
 const plugins = [{
-  Query:()=>({id:"mp_client",name:"RED4ext-MP Client",author:"Ombra-Net",version:"0.2.0",sdk:"1.0.0",runtime:"independent",dependencies:[]}),
+  Query:()=>({id:"mp_client",name:"RED4ext-MP Client",author:"Ombra-Net",version:"0.3.1",sdk:"1.0.0",runtime:"independent",dependencies:[]}),
   Supports:()=>1,
   Main(handle,reason,sdk){
     if(reason===0){
@@ -8055,7 +9946,7 @@ const plugins = [{
 }];
 
 plugins.push(Object.assign((({
-  Query:()=>({id:"demo_client",name:"Ombra compatibility sample",author:"Ombra-Net",version:"0.2.0",sdk:"1.0.0",runtime:"independent",dependencies:[{id:"mp_client",minVersion:"0.2.0",maxVersionExclusive:"0.3.0"}],minRuntimeVersion:"0.2.0",side:"client",requiresCapabilities:["gameLifecycle","rpc"]}),
+  Query:()=>({id:"demo_client",name:"Ombra compatibility sample",author:"Ombra-Net",version:"0.3.1",sdk:"1.0.0",runtime:"independent",dependencies:[{id:"mp_client",minVersion:"0.3.0",maxVersionExclusive:"0.4.0"}],minRuntimeVersion:"0.3.0",side:"client",requiresCapabilities:["gameLifecycle","rpc"]}),
   Supports:()=>1,
   Main(handle,reason,sdk){
     if(reason===0){
@@ -8077,10 +9968,19 @@ plugins.push(Object.assign((({
 ),{config:{}}));
 const bridge=RED4extMPBridge.createClient(mp);
 let runtime;
+// Opt-in MpClasses catalog packaged by tools/build.cjs (npm run gen:mpclasses). Read lazily, once, with
+// mp.resources.loadFile(getCurrentName(), "mpclasses.json") (https://docs.cyber.mp/reference/client/api/global/mpresources/).
+const readPackagedData=name=>()=>{
+  if(typeof mp.resources?.loadFile!=="function"||typeof mp.resources?.getCurrentName!=="function")throw Error("CyberMP API unavailable: mp.resources.loadFile");
+  const text=mp.resources.loadFile(mp.resources.getCurrentName(),name);
+  if(typeof text!=="string"||!text.length)throw Error("Packaged data file empty or unreadable: "+name);
+  return text;
+};
+const mpClassesCatalog=packagedData.includes("mpclasses.json")?readPackagedData("mpclasses.json"):null;
 try {
   // Per-plugin isolation as upstream PluginSystem. No config file is packaged for the client and it has no documented
   // filesystem: loader config defaults (all plugins enabled, none ignored), console logging, no log files.
-  runtime = RED4extMP.createRuntime({side:"client",mp,plugins,assets:packagedAssets,bridge,isolatePlugins:true});
+  runtime = RED4extMP.createRuntime({side:"client",mp,plugins,assets:packagedAssets,bridge,isolatePlugins:true,mpClassesCatalog});
   mp.events.on("resourceStop", () => { runtime.stop(); bridge.stop(); });
   runtime.start();
 } catch (error) {
@@ -8090,7 +9990,41 @@ try {
 if(typeof mp.exports==="function"){
  mp.exports("getVersion",()=>RED4extMP.VERSION);
  mp.exports("getCapabilities",()=>runtime.diagnostics().capabilities);
- mp.exports("getDiagnostics",()=>runtime.diagnostics());
+ // On a real CyberMP client the raw diagnostics() object did not cross mp.exports ("failed trigger export getDiagnostics").
+ // The export therefore hands out a fresh plain JSON copy: BigInt -> decimal string, Map -> object, Set -> array,
+ // functions and symbols dropped, frozen objects replaced by unfrozen copies. Which of these the host rejects is not
+ // documented, so the first call logs which top-level fields were not plain data; if the export still fails, that line
+ // tells the causes apart.
+ const tagOf=v=>Object.prototype.toString.call(v);
+ const exportSafe=v=>JSON.parse(JSON.stringify(v,(key,x)=>{
+  if(typeof x==="bigint")return x.toString();
+  if(typeof x==="function"||typeof x==="symbol")return undefined;
+  if(x!==null&&typeof x==="object"){const tag=tagOf(x);if(tag==="[object Map]")return Object.fromEntries(x);if(tag==="[object Set]")return[...x];}
+  return x;
+ }));
+ const unsafeKinds=(v,seen)=>{
+  if(v===null||typeof v!=="object")return typeof v==="bigint"||typeof v==="function"||typeof v==="symbol"?[typeof v]:[];
+  if(seen.has(v))return["circular"];
+  seen.add(v);
+  const tag=tagOf(v),collection=tag==="[object Map]"||tag==="[object Set]";
+  const out=new Set(tag==="[object Object]"||tag==="[object Array]"?[]:[tag.slice(8,-1)]);
+  if(Object.isFrozen(v))out.add("frozen");
+  for(const x of collection?v.values():Object.values(v))for(const kind of unsafeKinds(x,seen))out.add(kind);
+  seen.delete(v);
+  return[...out];
+ };
+ let exportKindsReported=false;
+ mp.exports("getDiagnostics",()=>{
+  const d=runtime.diagnostics();
+  if(!exportKindsReported){
+   exportKindsReported=true;
+   try{
+    const bad=Object.keys(d).map(key=>[key,unsafeKinds(d[key],new Set())]).filter(([,kinds])=>kinds.length).map(([key,kinds])=>key+"="+kinds.join("/"));
+    console.log("[RED4ext-MP] getDiagnostics: fields that were not plain data before the export copy: "+(bad.join(", ")||"none"));
+   }catch(_){/* the report is best effort; the copy below still decides the result */}
+  }
+  try{return exportSafe(d);}catch(e){return{error:"diagnostics could not be copied for export: "+String(e&&e.message||e)};}
+ });
  mp.exports("listPlugins",()=>runtime.list().map(({id,version})=>({id,version})));
 }
 mp.game.onGameLoaded(()=>{if(runtime.stopped)return;return bridge.status().then(s=>console.log("[RED4ext-MP] Server status: "+JSON.stringify(s))).catch(e=>console.warn("[RED4ext-MP] "+String(e)));});

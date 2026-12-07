@@ -1,5 +1,5 @@
 {
-  "version": "0.2.0",
+  "version": "0.3.1",
   "files": [
     {
       "path": "resource.toml",
@@ -8,13 +8,13 @@
     },
     {
       "path": "server.js",
-      "size": 616554,
-      "sha256": "e6474b4634b796c4eb55f4c55d1a2bd4b0a59a393e0f84262535f03810bfcebc"
+      "size": 734954,
+      "sha256": "02541b32a81b2d02936be7229eb88eb019963ccb817fc30a12de1db0bbe5a57e"
     },
     {
       "path": "client.js",
-      "size": 608753,
-      "sha256": "e2ddaaf3faea1e47a4976d7bcae0c00cb01ef88641623d65b6492d96d8760c4d"
+      "size": 741137,
+      "sha256": "53a4f33751054039dcb6718edb74af3317468bab6d52007e53830aa5f8e89fee"
     }
   ]
 }
