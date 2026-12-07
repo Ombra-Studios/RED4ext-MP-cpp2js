@@ -1,4 +1,10 @@
 # Changelog
+## Nelansat
+- Traducere 1:1 a RED4ext.SDK în `sdk/RED4ext/` (commit upstream `1f1db1d73d1a809c959008273ad7738eacf9c1c5`): 183 de antete scrise de mână, câte un modul JavaScript pentru fiecare, cu implementările din `-inl.hpp` și `src/`; 10 189 antete generate (9 066 structuri, 1 098 enumerări, 25 de câmpuri de biți) ca tabele; codul de sprijin în `sdk/runtime/` (layout MSVC x64, pointeri, memorie, octeți, `printf`). Convenții și limite în `docs/SDK-1TO1.md`.
+- Traducerea este separată de portul din `src/`: nu intră în `server.js` / `client.js`, nu schimbă API-ul de plugin și nu are declarații TypeScript. Nu atinge jocul: funcțiile care au nevoie de motor aruncă `RelocationError`; 20 de funcții ale motorului care lucrează doar cu date ținute în JavaScript au un înlocuitor local.
+- Unelte: `tools/sdk1to1/check.cjs` (verificator de paritate față de un checkout al SDK-ului: 1 647 de structuri, 1 916 metode, 224 de operatori, 712 aserțiuni de layout, 10 589 de layouturi), `bundle.cjs` (tot SDK-ul într-un singur fișier, `dist/`), generatoarele `gen-natives.cjs`, `gen-headers.cjs`, `gen-pools.cjs` și `scaffold.cjs`.
+- Teste: 117 teste noi în 19 fișiere `tests/sdk1to1-*.test.cjs`, rulate de `npm test`; acoperă 99,6 % din liniile din `sdk/`. Rulează în Node; nicio parte a traducerii nu a fost rulată într-un CyberMP real.
+- `.gitignore`: `dist/`.
 ## 0.2.0
 - API-ul de plugin v1: 34 din 34 de funcții acoperite (2 real, 28 adaptat, 4 controlat de gazdă). Loader: 12 din 12 (lista L1–L12; componentele upstream din afara listei, de exemplu `loader.saveableSystems`, blocat, sunt listate separat). RED4ext.SDK: 94 din 138 (≈ 68%), 44 de elemente blocate; inventarul complet este în `docs/sdk-inventory.json`, verificat de `tests/sdk-inventory.test.cjs`.
 - Izolare per plugin completată: la descărcarea unui singur plugin se eliberează hook-urile lui (observatori inerți, slotul de override liber pentru alt plugin), `sdk.fileStreams` nu mai scrie după descărcare sau oprire, iar `sdk.hashing.namePool` este propriu fiecărui plugin.

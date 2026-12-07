@@ -121,6 +121,17 @@ Vezi docs/PLUGIN-MODULES.md pentru utilizare și modelul de securitate. Pentru u
 - Declarații TypeScript în sdk/red4ext-mp.d.ts.
 - Plugin manager, logger, lifecycle, verificarea expeditorului și protocolul de status din v0.1.0 sunt păstrate.
 
+## Traducerea 1:1 a RED4ext.SDK (nelansată)
+`sdk/RED4ext/` conține traducerea literală în JavaScript a surselor C++ din RED4ext.SDK: cele 183 de antete scrise de mână, fiecare cu modulul lui (structură cu structură și funcție cu funcție), și cele 10 189 antete generate din reflexia jocului, ca tabele. Este separată de portul din `src/` și **nu este integrată**: nu intră în `server.js` și `client.js`, nu este descrisă în `sdk/red4ext-mp.d.ts` și nu a fost rulată într-un CyberMP real.
+
+Traducerea nu atinge jocul. Tot ce în C++ ajunge la executabilul jocului printr-un hash de adresă aruncă aici `RelocationError`, cu excepția a 20 de funcții care lucrează doar cu date ținute oricum în JavaScript (pool-ul de nume, `CString`, evidența alocărilor) și au un înlocuitor local.
+
+```sh
+node tools/sdk1to1/check.cjs "C:/cale/RED4ext.SDK" --isolated
+node tools/sdk1to1/bundle.cjs
+```
+Prima comandă compară fiecare declarație a SDK-ului cu modulul ei; a doua scrie tot SDK-ul tradus într-un singur fișier (`dist/red4ext-sdk.js`). [Convenții de traducere, verificare, neconcordanțele găsite în sursele originale și limite](docs/SDK-1TO1.md).
+
 ## Dezvoltare
 Node.js 22+ este necesar numai pe calculatorul de dezvoltare.
 ```sh

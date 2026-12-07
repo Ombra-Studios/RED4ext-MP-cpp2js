@@ -30,3 +30,10 @@
 - [ ] Cu `dev.console = true`, rulează comanda `red4ext status` de pe un client și confirmă că serverul scrie invocarea cu ID-ul jucătorului și refuză `loglevel <nivel>`.
 - [ ] Un plugin care aruncă în `Main` este descărcat singur; celelalte rămân active, iar la oprire apare un raport în `data/red4ext_mp/crash/`.
 
+## Traducerea 1:1 a RED4ext.SDK (nelansată)
+Nimic din `sdk/RED4ext/` nu a rulat într-un CyberMP real. Înainte de a o folosi într-o resursă:
+- [ ] Construiește pachetul cu `node tools/sdk1to1/bundle.cjs` și încarcă `dist/red4ext-sdk.js` într-o resursă de test, pe server și pe client. Confirmă că scriptul se încarcă (3,8 MB) și că variabila globală `RED4extSDK` există.
+- [ ] Măsoară timpul de încărcare și memoria ocupată, pe server și pe client. Dacă sunt prea mari, construiește un pachet cu o intrare mai mică (`--entry`), numai cu antetele folosite.
+- [ ] În resursa de test, rulează `new RED4extSDK.RED4ext.CName("Player").hash` și compară cu valoarea din joc; apoi rulează `RED4extSDK.runtime.layout.verify()` și confirmă că `asserts.failed` este gol (aserțiunile se adună pe măsură ce antetele sunt încărcate, deci după folosirea lui `RED4extSDK.RED4ext`).
+- [ ] Confirmă că motorul JavaScript al CyberMP acceptă ce folosește traducerea: `BigInt`, `BigUint64Array`, câmpuri statice de clasă, `WeakMap`, `DataView` cu valori pe 64 de biți.
+- [ ] Confirmă că un apel care are nevoie de motor (de exemplu `RED4extSDK.RED4ext.CGameEngine.Get()`) aruncă `RelocationError` și nu oprește resursa.
